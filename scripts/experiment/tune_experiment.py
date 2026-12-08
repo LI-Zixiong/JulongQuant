@@ -6,16 +6,20 @@ Usage:
     python -m scripts.experiment.tune_trees --model lightgbm
     python -m scripts.experiment.tune_trees --model xgboost
 """
+
 import argparse
 from copy import deepcopy
+
 
 from src.experiment.config import ExperimentConfig
 from src.experiment.tuning import run_grid_search
 
 # ── Base config from run_experiment.py ────────────────────────────
 # Only the model under test is active. All other settings are frozen.
+
+from src.config.paths import LEGACY_FACTOR_PANEL_1500, experiment_dir, experiment_report
 BASE = ExperimentConfig(
-    data_path="dataset/processed/factor_panel_1500_54_ind.parquet",
+    data_path=str(LEGACY_FACTOR_PANEL_1500),
     date_col="time",
     stock_col="stock_id",
     target_col="5d_next_raw",
@@ -83,16 +87,18 @@ BASE = ExperimentConfig(
     },
     top_n=50,
     periods_per_year=252,
+    end_date="2026-07-15",                  # tune on the 001 research window
     model_params={
         "lightgbm": {
-            "n_estimators": 1000,
-            "learning_rate": 0.05,
+            "n_estimators": 6000,
+            "learning_rate": 0.02,
             "num_leaves": 255,
             "early_stopping_rounds": None,
             "feature_fraction": 0.8,
             "subsample": 0.8,
             "min_child_samples": 50,
             "reg_alpha": 1.0,
+            "reg_lambda": 0.0,
             "cat_smooth": 10.0,
             "cat_l2": 10.0,
         },
@@ -108,9 +114,11 @@ BASE = ExperimentConfig(
 
 # ── Parameter grids ────────────────────────────────────────────────
 LGBM_GRID = {
-    "model_params.lightgbm.max_depth": [10, 14],
+    "model_params.lightgbm.num_leaves": [127],
+    "model_params.lightgbm.reg_alpha": [1.0],
+    "model_params.lightgbm.reg_lambda": [10.0],
 }
-# 2 trials — max_depth direction
+# 1 trial — best combo (127/1/10), n_tree grid up to 6000 (convergence check)
 
 XGBOOST_GRID = {
     "model_params.xgboost.max_depth": [4, 5, 6, 7],
@@ -158,8 +166,8 @@ if __name__ == "__main__":
     for model in models:
         base = deepcopy(BASE)
         base.model_names = (model,)
-        base.output_dir = f"dataset/output/tuning/{model}_v1"
-        base.report_path = f"reports/tuning/{model}_v1.md"
+        base.output_dir = str(experiment_dir(f"tuning/{model}_v1"))
+        base.report_path = str(experiment_report(f"tuning/{model}_v1"))
 
         if model == "xgboost" and XGBOOST_BASE_OVERRIDE:
             base.model_params.update(XGBOOST_BASE_OVERRIDE)

@@ -16,6 +16,12 @@ import tushare as ts
 
 SLEEP = 0.35
 
+DAILY_BASIC_FIELDS = (
+    "ts_code,trade_date,close,turnover_rate,turnover_rate_f,volume_ratio,"
+    "pe,pe_ttm,pb,ps,ps_ttm,dv_ratio,dv_ttm,total_share,float_share,"
+    "free_share,total_mv,circ_mv,limit_status"
+)
+
 
 def _load_dotenv_token() -> None:
     """Set TUSHARE_TOKEN from .env if not already set."""
@@ -63,7 +69,7 @@ def pull_one_date(trade_date: str) -> pd.DataFrame | None:
                   fields="ts_code,trade_date,open,high,low,close,pre_close,"
                          "vol,amount,pct_chg,ah_vol,ah_amount")
     time.sleep(SLEEP)
-    db = pro.daily_basic(trade_date=trade_date)
+    db = pro.daily_basic(trade_date=trade_date, fields=DAILY_BASIC_FIELDS)
     time.sleep(SLEEP)
     af = pro.adj_factor(trade_date=trade_date)
     time.sleep(SLEEP)
@@ -119,6 +125,7 @@ def pull_one_date(trade_date: str) -> pd.DataFrame | None:
             ("circ_mv", "mktcap_float", 10000),
             ("total_share", "total_share", 10000),
             ("float_share", "float_share", 10000),
+            ("free_share", "free_share", 10000),
         ]:
             if tcol in db_map.columns:
                 out[ocol] = out["stock_id"].map(
@@ -137,6 +144,30 @@ def pull_one_date(trade_date: str) -> pd.DataFrame | None:
                         if x in db_map.index else np.nan
                     )
                 )
+
+    # limit_status: Tushare official daily_basic field (0-6) kept as-is.
+    # 2/3 = 涨停 (3 = 一字), 5/6 = 跌停 (6 = 一字), 1/4 = 涨/跌, 0 = 平盘.
+    # Fallback to ±9.5% derivation only when the official field is absent.
+    if db is not None and len(db) > 0 and "limit_status" in db_map.columns:
+        out["limit_status"] = out["stock_id"].map(
+            lambda x: (
+                pd.to_numeric(db_map["limit_status"].get(x, np.nan),
+                              errors="coerce")
+                if x in db_map.index else np.nan
+            )
+        )
+    else:
+        ls = np.select(
+            [out["pct_chg"] >= 9.5, out["pct_chg"] <= -9.5,
+             out["ret_daily"] > 0, out["ret_daily"] < 0],
+            [2, 5, 1, 4],
+            default=0,
+        )
+        same_ohlc = (out["open"] == out["high"]) & (out["low"] == out["close"])
+        out["limit_status"] = np.where(
+            same_ohlc & (ls == 2), 3,
+            np.where(same_ohlc & (ls == 5), 6, ls),
+        )
 
     # Market VW return — used by base panel / factor panel
     valid = out["ret_daily"].notna() & out["mktcap_total"].notna() & (out["mktcap_total"] > 0)

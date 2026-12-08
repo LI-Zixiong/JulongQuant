@@ -24,17 +24,20 @@ Live scoring is intentionally limited to the diagnostic baseline:
 
 from __future__ import annotations
 
+
 import argparse
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from src.config.paths import EVIDENCE, LEGACY_FACTOR_PANEL_1500, LEGACY_UNIFIED_DAILY
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import numpy as np
 import pandas as pd
+
 
 from src.backtest.ensemble_methods import (
     single_model, equal_weight, rank_ridge,
@@ -67,10 +70,10 @@ class EvalConfig:
     bayes_window: int = 63
     bayes_half_life: int | None = None
     bayes_clip: float = 2.0
-    output_dir: Path = Path("reports/strategy_v1/evidence")
+    output_dir: Path = EVIDENCE
     exp_dir: Path = Path(ExperimentConfig().output_dir)
-    returns_path: Path = Path("dataset/processed/unified_daily_panel.parquet")
-    factor_path: Path = Path("dataset/processed/factor_panel_1500_54_ind.parquet")
+    returns_path: Path = LEGACY_UNIFIED_DAILY
+    factor_path: Path = LEGACY_FACTOR_PANEL_1500
 
     @property
     def tag(self):
@@ -518,7 +521,8 @@ def main() -> None:
         _add(ew_label, s_ew)
 
         print(f"  {'':>16s}  {'Sharpe':>8s}  {'NAV':>8s}  {'MaxDD':>8s}  {'AnnRet':>8s}  {'TO':>7s}  {'Hit':>7s}  {'MV%':>6s}  {'Pos':>6s}")
-        for label, s in [("Bayes (paper)", bayes_paper), ("Bayes (real)", s_bayes), ("EW 5d (real)", s_ew)]:
+        for label, s in [("Bayes (paper)", bayes_paper), ("Bayes (real)", s_bayes),
+                         (f"EW {cfg.smooth_window}d (real)", s_ew)]:
             print(f"  {label:>16s}  {s.get('sharpe_ratio',0):>8.4f}  {s.get('final_nav',0):>8.4f}  {s.get('max_drawdown',0):>7.1%}  "
                   f"{s.get('annualized_return',0):>7.2%}  {s.get('mean_turnover',0):>6.2%}  {s.get('hit_rate',0):>6.2%}  "
                   f"{s.get('mean_market_value_pct',1):>5.0%}  {s.get('mean_n_positions',0):>5.0f}")

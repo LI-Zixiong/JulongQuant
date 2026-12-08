@@ -19,6 +19,21 @@ from src.experiment.config import ExperimentConfig
 from src.experiment.returns import align_predictions_to_returns
 
 
+def limit_up_mask(limit_status: pd.Series) -> pd.Series:
+    """Encoding-aware limit-up mask.
+
+    Official Tushare encoding: 2/3 = 涨停 (incl. 一字).  Legacy encoding used by
+    the pre-rebuild panels: 1 = 涨停.  Detect by the values actually present so
+    both old and new panels filter identically.
+    """
+    s = pd.to_numeric(limit_status, errors="coerce")
+    if s.isin([2, 3]).any():
+        return s.isin([2, 3])
+    if (s == -1).any():
+        return s == 1
+    return s.isin([2, 3])
+
+
 def evaluate_prediction_split(
     pred_df: pd.DataFrame,
     returns_df: pd.DataFrame,
@@ -57,10 +72,9 @@ def evaluate_prediction_split(
         pred_col=pred_col,
         return_col=config.return_col,
     )
-    if "limit_status" in pred_df_bt.columns:
-        pred_df_bt = pred_df_bt[
-            pred_df_bt["limit_status"].ne(1) | pred_df_bt["limit_status"].isna()
-        ].reset_index(drop=True)
+    # Limit-up names stay in the candidate table: the portfolio builder freezes
+    # the Top-N first and drops un-buyable names afterwards without backfilling,
+    # matching the production account (real_backtest.py target selection).
 
     metrics: dict[str, Any] = {}
 

@@ -13,6 +13,7 @@ Usage:
 """
 from __future__ import annotations
 
+
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,7 +21,10 @@ import numpy as np
 import pandas as pd
 
 
+
+from src.config.paths import LEGACY_FACTOR_PANEL_1500, LEGACY_UNIFIED_DAILY, MARKET_REGIME_CSV, MARKET_REGIME_PLOT
 @dataclass(frozen=True)
+
 class RegimeConfig:
     """V1 defaults. All windows are trading days."""
 
@@ -170,10 +174,11 @@ def _vol_hysteresis(percentile: pd.Series, cfg: RegimeConfig) -> pd.Series:
 
 
 def build_regime(
-    panel_path: str = "dataset/processed/factor_panel_1500_54_ind.parquet",
-    warmup_panel_path: str = "dataset/processed/unified_daily_panel.parquet",
+    panel_path: str = str(LEGACY_FACTOR_PANEL_1500),
+    warmup_panel_path: str = str(LEGACY_UNIFIED_DAILY),
     stock_col: str = "stock_id",
     config: RegimeConfig | None = None,
+    store=None,
     # Legacy keyword arguments remain accepted for callers of the old function.
     ma_window: int | None = None,
     vol_window: int | None = None,
@@ -202,7 +207,10 @@ def build_regime(
     required = ["time", stock_col, "ret_daily"]
 
     # ── Main panel (trading universe) ──
-    fp = pd.read_parquet(panel_path, columns=required)
+    if store is not None:
+        fp = store.read("factor_panel", columns=required)
+    else:
+        fp = pd.read_parquet(panel_path, columns=required)
     missing = set(required).difference(fp.columns)
     if missing:
         raise KeyError(f"Panel is missing required columns: {sorted(missing)}")
@@ -213,7 +221,7 @@ def build_regime(
 
     # ── Warm-up panel (earlier data, broader universe) ──
     warmup_path = Path(warmup_panel_path)
-    if warmup_path.exists():
+    if store is None and warmup_path.exists():
         wu = pd.read_parquet(warmup_path, columns=required)
         wu["time"] = pd.to_datetime(wu["time"])
         wu["ret_daily"] = pd.to_numeric(wu["ret_daily"], errors="coerce")
@@ -223,6 +231,17 @@ def build_regime(
             fp = pd.concat([wu, fp], ignore_index=True)
             print(f"  Warm-up: {wu['time'].nunique()} pre-panel dates appended "
                   f"({wu['time'].min().date()} → {wu['time'].max().date()})")
+
+    if store is not None:
+        wu = store.read("base_panel", columns=required)
+        wu["time"] = pd.to_datetime(wu["time"])
+        wu["ret_daily"] = pd.to_numeric(wu["ret_daily"], errors="coerce")
+        wu = wu.dropna(subset=["time", stock_col])
+        wu = wu[wu["time"] < panel_start]
+        if len(wu) > 0:
+            fp = pd.concat([wu, fp], ignore_index=True)
+            print(f"  Warm-up: {wu['time'].nunique()} pre-panel dates appended "
+                  f"({wu['time'].min().date()} ~ {wu['time'].max().date()})")
 
     fp = fp.sort_values([stock_col, "time"])
     if fp.duplicated(["time", stock_col]).any():
@@ -423,12 +442,14 @@ def plot_regime(regime: pd.DataFrame, save_path: str) -> None:
 
 
 if __name__ == "__main__":
-    regime_df = build_regime()
-    csv_path = Path("dataset/input/market_regime.csv")
+    from src.pipeline.live_store import LiveStore
+    regime_df = build_regime(store=LiveStore())
+    csv_path = MARKET_REGIME_CSV
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     regime_df.to_csv(csv_path, index=False)
     print(f"Saved: {csv_path}")
     print(regime_df["regime"].value_counts(dropna=False).to_string())
 
-    plot_regime(regime_df, "reports/pics/market_regime.png")
-    print("Saved: reports/pics/market_regime.png")
+    plot_regime(regime_df, str(MARKET_REGIME_PLOT))
+    print(f"Saved: {MARKET_REGIME_PLOT}")
+

@@ -7,6 +7,7 @@ fully readable; orphaned staging directories can be removed on the next run.
 """
 from __future__ import annotations
 
+
 import json
 import os
 import shutil
@@ -19,6 +20,8 @@ from typing import Any, Iterable, Mapping, Sequence
 import pandas as pd
 
 
+
+from src.config.paths import DEFAULT_LIVE_STORE
 MANIFEST_VERSION = 1
 DATASETS = ("base_panel", "factor_panel", "predictions")
 
@@ -73,7 +76,7 @@ class LiveManifest:
 class LiveStore:
     """Read committed generations and create copy-on-write transactions."""
 
-    def __init__(self, root: str | Path = "dataset/cache/live") -> None:
+    def __init__(self, root: str | Path = DEFAULT_LIVE_STORE) -> None:
         self.root = Path(root)
         self.pointer_path = self.root / "manifest.json"
         self.generations_dir = self.root / "generations"
@@ -256,6 +259,59 @@ class LiveTransaction:
         if current is None or latest > pd.Timestamp(current):
             self.watermarks[dataset] = latest.date().isoformat()
 
+    def remove_dates(
+        self,
+        dataset: str,
+        dates: Sequence[pd.Timestamp | str],
+    ) -> None:
+        """Remove rows for the given dates from affected monthly partitions.
+
+        Partitions that become empty are dropped from the mapping.  The
+        dataset watermark rolls back to the latest remaining date.
+        """
+        if dataset not in DATASETS:
+            raise ValueError(f"Unknown dataset: {dataset}")
+        if not dates:
+            return
+        date_set = {pd.Timestamp(v).normalize() for v in dates}
+        keys = sorted({_partition_key(v) for v in date_set})
+        for key in keys:
+            old_rel = self.datasets[dataset].get(key)
+            if not old_rel:
+                continue
+            old = _normalize_keys(pd.read_parquet(self.store.root / old_rel))
+            keep = old[~pd.to_datetime(old["time"]).isin(date_set)]
+            if keep.empty:
+                self.datasets[dataset].pop(key, None)
+                continue
+            combined = keep.sort_values(["time", "stock_id"]).reset_index(drop=True)
+            _validate_partition(combined, key)
+            rel = Path("files") / dataset / f"{key}.parquet"
+            path = self.stage / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            combined.to_parquet(path, index=False)
+            self._staged_files[f"{dataset}:{key}"] = path
+            self.datasets[dataset][key] = str(rel)
+
+        # Roll the watermark back if any removed date is at/after it.
+        current = self.watermarks.get(dataset)
+        if current and any(pd.Timestamp(v) >= pd.Timestamp(current) for v in date_set):
+            mapped = sorted(self.datasets[dataset])
+            latest: pd.Timestamp | None = None
+            for key in reversed(mapped):
+                token = f"{dataset}:{key}"
+                if token in self._staged_files:
+                    part = pd.read_parquet(self._staged_files[token], columns=["time"])
+                else:
+                    part = pd.read_parquet(
+                        self.store.root / self.datasets[dataset][key],
+                        columns=["time"],
+                    )
+                if not part.empty:
+                    latest = pd.Timestamp(part["time"].max())
+                    break
+            self.watermarks[dataset] = latest.date().isoformat() if latest else ""
+
     def commit(self, metadata: Mapping[str, Any] | None = None) -> LiveManifest:
         if self._committed:
             raise RuntimeError("Transaction was already committed")
@@ -302,3 +358,4 @@ class LiveTransaction:
             generation_manifest=generation_manifest,
             committed_at=pointer_payload["committed_at"],
         )
+

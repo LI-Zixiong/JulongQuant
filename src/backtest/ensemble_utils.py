@@ -21,12 +21,14 @@ Outputs:
 
 from __future__ import annotations
 
+
 import argparse
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from src.config.paths import EVIDENCE, LEGACY_UNIFIED_DAILY, experiment_dir
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if not (PROJECT_ROOT / "src").exists():
     PROJECT_ROOT = Path.cwd()
@@ -35,6 +37,8 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import numpy as np
 import pandas as pd
+
+
 from src.backtest.engine import TransactionCostConfig, run_backtest
 from src.backtest.metrics import prediction_ic_summary
 from src.backtest.portfolio import PortfolioConfig
@@ -67,9 +71,9 @@ IC_METRIC_KEYS = (
 
 @dataclass(frozen=True)
 class EnsembleConfig:
-    exp_dir: Path = Path("dataset/output/experiment_003")
-    returns_path: Path = Path("dataset/processed/unified_daily_panel.parquet")
-    output_dir: Path = Path("reports/strategy_v1")
+    exp_dir: Path = experiment_dir("experiment_001")
+    returns_path: Path = LEGACY_UNIFIED_DAILY
+    output_dir: Path = EVIDENCE.parent
     models: tuple[str, ...] = DEFAULT_MODELS
     smooth_windows: tuple[int, ...] = DEFAULT_SMOOTH_WINDOWS
     grid_weights: tuple[tuple[float, ...], ...] = DEFAULT_GRID_WEIGHTS
@@ -820,9 +824,9 @@ def parse_weight_tuples(text: str) -> tuple[tuple[float, ...], ...]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Evaluate Strategy V1 model ensembles from saved predictions.")
-    parser.add_argument("--exp-dir", type=Path, default=Path("dataset/output/experiment_003"))
-    parser.add_argument("--returns-path", type=Path, default=Path("dataset/processed/unified_daily_panel.parquet"))
-    parser.add_argument("--output-dir", type=Path, default=Path("reports/strategy_v1"))
+    parser.add_argument("--exp-dir", type=Path, default=experiment_dir("experiment_001"))
+    parser.add_argument("--returns-path", type=Path, default=LEGACY_UNIFIED_DAILY)
+    parser.add_argument("--output-dir", type=Path, default=EVIDENCE.parent)
     parser.add_argument("--models", type=parse_models, default=DEFAULT_MODELS, help="Comma-separated model names.")
     parser.add_argument("--smooth-windows", type=parse_tuple_of_ints, default=DEFAULT_SMOOTH_WINDOWS, help="Comma-separated windows, e.g. 1,3,5")
     parser.add_argument(

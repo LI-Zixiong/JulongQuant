@@ -12,15 +12,15 @@ Torch models (DLinear/GatedDW-TCN):
         backtest(y_perm)
         importance = baseline_sharpe - permuted_sharpe
 
-Designed for Big Bear / JulongQuant experiment_005.
+Designed for Big Bear / JulongQuant experiment_001.
 
 Usage examples
 --------------
 # Tree gain + DLinear/GatedDW permutation on top 30 IC candidates:
 python -m scripts.evaluation.diagnose_factor_importance \
-  --experiment-dir dataset/output/experiment_005 \
+  --experiment-dir dataset/output/experiment_001 \
   --data-path dataset/processed/factor_panel_1500_54_ind.parquet \
-  --icir-csv dataset/output/experiment_005/icir_ranking.csv \
+  --icir-csv dataset/output/experiment_001/icir_ranking.csv \
   --torch-top-n 30 \
   --ic-threshold 0.03
 
@@ -37,6 +37,7 @@ python -m scripts.evaluation.diagnose_factor_importance \
 
 from __future__ import annotations
 
+
 import argparse
 import json
 import sys
@@ -44,12 +45,14 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
+from src.config.paths import LEGACY_FACTOR_PANEL_1500, experiment_dir
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import numpy as np
 import pandas as pd
+
 
 from src.experiment.config import ExperimentConfig
 from src.data.dataset_builder import PanelDatasetBuilder
@@ -614,9 +617,9 @@ def build_combined(out_dir: Path, outputs: list[pd.DataFrame]) -> pd.DataFrame:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
 
-    parser.add_argument("--experiment-dir", type=str, default="dataset/output/experiment_005")
+    parser.add_argument("--experiment-dir", type=str, default=str(experiment_dir("experiment_001")))
     parser.add_argument("--output-dir", type=str, default=None)
-    parser.add_argument("--data-path", type=str, default="dataset/processed/factor_panel_1500_54_ind.parquet")
+    parser.add_argument("--data-path", type=str, default=str(LEGACY_FACTOR_PANEL_1500))
     parser.add_argument("--feature-cols-json", type=str, default=None)
 
     parser.add_argument("--models", nargs="+", default=list(MODELS), choices=list(MODELS))

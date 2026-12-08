@@ -17,6 +17,7 @@ Design notes
 
 from __future__ import annotations
 
+
 import gc
 import json
 import shutil
@@ -30,11 +31,14 @@ import numpy as np
 import pandas as pd
 
 
+
 # ---------------------------------------------------------------------
 # Factor names
 # ---------------------------------------------------------------------
 
 
+from src.config.paths import LEGACY_FACTOR_PANEL_24, LEGACY_FACTOR_PANEL_24_METADATA, LEGACY_ADJ_FACTOR, LEGACY_FINANCIAL_QUARTERLY, LEGACY_UNIFIED_DAILY
+from src.config.write_guard import guard_write
 BARRA12_FACTORS: tuple[str, ...] = (
     "F001SIZE",
     "F002SIZENL",
@@ -118,8 +122,18 @@ NEW45_FACTORS: tuple[str, ...] = (
     "F100INV_MINUS_REV",
 )
 
+NEW6_FACTORS: tuple[str, ...] = (
+    "F101FORECAST_EARN",
+    "F102EXPRESS_REVISION",
+    "F103HOLDER_CONC",
+    "F104UNLOCK_PRESSURE_60",
+    "F105GOODWILL_ASSET",
+    "F106FIXED_ASSET_TURN",
+)
+
 DEFAULT_FACTOR_NAMES: tuple[str, ...] = (
-    BARRA12_FACTORS + NEW12_FACTORS + TECH24_FACTORS + FIN6_FACTORS + IND1_FACTORS + NEW45_FACTORS
+    BARRA12_FACTORS + NEW12_FACTORS + TECH24_FACTORS + FIN6_FACTORS + IND1_FACTORS
+    + NEW45_FACTORS + NEW6_FACTORS
 )
 
 FACTOR_ALIAS: dict[str, str] = {}
@@ -137,10 +151,10 @@ FACTOR_ALIAS: dict[str, str] = {}
 class FactorPanelConfig:
     """Configuration for factor panel computation."""
 
-    base_panel_path: str | Path = "dataset/processed/unified_daily_panel.parquet"
-    financial_panel_path: str | Path = "dataset/processed/financial_quarterly_panel.parquet"
-    output_path: str | Path = "dataset/processed/factor_panel_24_ind.parquet"
-    metadata_path: str | Path = "dataset/processed/factor_panel_24_metadata.json"
+    base_panel_path: str | Path = str(LEGACY_UNIFIED_DAILY)
+    financial_panel_path: str | Path = str(LEGACY_FINANCIAL_QUARTERLY)
+    output_path: str | Path = str(LEGACY_FACTOR_PANEL_24)
+    metadata_path: str | Path = str(LEGACY_FACTOR_PANEL_24_METADATA)
 
     model_start_date: str = "2015-06-01"
     date_col: str = "time"
@@ -192,7 +206,7 @@ class FactorPanelConfig:
     # Path to standalone adj_factor panel (pulled from Tushare API).
     # When provided and the file exists, adj_factor is merged from here instead of
     # being derived from close_adj/close.  Defaults to the canonical location.
-    adj_factor_path: str = "dataset/input/tushare/adj_factor_panel.parquet"
+    adj_factor_path: str = str(LEGACY_ADJ_FACTOR)
 
     # Metadata / version
     factor_version: str = "v1_24f"
@@ -245,7 +259,29 @@ FACTOR_BATCH_SPECS: tuple[FactorBatchSpec, ...] = (
                     ("mktcap_float", "mktcap_total"), "v2_financial"),
     FactorBatchSpec("v2_financing_growth", NEW45_FACTORS[38:45],
                     ("mktcap_float", "mktcap_total"), "v2_financial"),
+    FactorBatchSpec("v3_meta_event", NEW6_FACTORS,
+                    ("forecast_np_mid", "forecast_np_last", "forecast_ann_ts",
+                     "express_np", "express_yoy", "express_fc_mid", "express_ann_ts",
+                     "holder_num", "holder_num_prev", "holder_ann_ts",
+                     "unlock_share_60d", "free_share", "goodwill", "fix_assets",
+                     "fix_assets_lag", "total_assets", "industry_sw", "revenue"),
+                    None),
 )
+
+
+def _universe_stock_col(idx: pd.DataFrame) -> str:
+    for col in idx.columns:
+        name = str(col)
+        if "成份券代码" in name or "Constituent Code" in name:
+            return col
+    for col in idx.columns:
+        digits = idx[col].astype(str).str.strip().str.fullmatch(r"\d{6}")
+        if digits.mean() > 0.9:
+            return col
+    raise ValueError(
+        f"Cannot locate constituent-code column in universe file; "
+        f"columns: {list(idx.columns)}"
+    )
 
 
 # ---------------------------------------------------------------------
@@ -277,14 +313,14 @@ def compute_factor_panel_full(
         universe: set[str] = set()
         for p in config.universe_paths:
             idx = pd.read_excel(p)
-            col = idx.columns[4]  # stock_id column
+            col = _universe_stock_col(idx)
             universe.update(idx[col].astype(str).str.strip().str.zfill(6))
         base = base[base[config.stock_col].isin(universe)].copy()
         print(f"Universe filter: {len(universe)} index stocks, "
               f"{base[config.stock_col].nunique()} in base panel")
 
     factor_names = tuple(config.factor_names)
-    output_path = Path(config.output_path)
+    output_path = guard_write(Path(config.output_path), purpose="factor panel output")
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     timestamp = pd.Timestamp.utcnow().strftime("%Y%m%d_%H%M%S_%f")
@@ -364,6 +400,7 @@ def compute_factor_panel_full(
         )
 
         audit = run_factor_panel_checks(panel, config, config.factor_names)
+        guard_write(output_path, purpose="factor panel parquet")
         panel.to_parquet(output_path, index=False)
 
         metadata = build_factor_metadata(panel=panel, config=config, audit=audit)
@@ -741,7 +778,9 @@ def compute_factor_columns(
         cache_key = "old_ttm_raws"
         if cache_key not in shared_cache:
             print_factor_progress("OLD_TTM", "financial raw table")
-            shared_cache[cache_key] = build_ttm_factor_raws(df, financial_quarterly, config)
+            shared_cache[cache_key] = build_ttm_factor_raws(
+                df, financial_quarterly, config, shared_cache,
+            )
         ttm_df = shared_cache[cache_key]
         keep = [config.date_col, config.stock_col] + [f"{f}_raw" for f in old_ttm_needed if f in needs]
         keep = [c for c in keep if c in ttm_df.columns]
@@ -749,7 +788,15 @@ def compute_factor_columns(
 
     if "F055IND" in needs:
         print_factor_progress("F055IND", "industry")
-        df["F055IND_raw"] = df["industry_sw"].fillna(-1).astype(float) if "industry_sw" in df.columns else -1.0
+        # Old convention stores SW L1 codes divided by 10000 (e.g. 370000 -> 37),
+        # matching the legacy gen1 panel.  Raw 110000-730000 codes dominate the
+        # DLinear LayerNorm input and crush every other feature (scale ratio
+        # ~1e-5), which zeroes the model's cross-sectional alpha.
+        if "industry_sw" in df.columns:
+            ind = df["industry_sw"].fillna(-1).astype(float)
+            df["F055IND_raw"] = np.where(ind > 0, ind / 10000.0, ind)
+        else:
+            df["F055IND_raw"] = -1.0
 
     # V2 factors F056GAP_UP_FAIL-F100INV_MINUS_REV.
     v2_needs = needs & set(NEW45_FACTORS)
@@ -765,6 +812,17 @@ def compute_factor_columns(
             if c not in (config.date_col, config.stock_col):
                 df[c] = v2_df[c].values
         del v2_df
+
+    # V3 meta/event factors F101FORECAST_EARN-F106FIXED_ASSET_TURN.
+    v3_needs = needs & set(NEW6_FACTORS)
+    if v3_needs:
+        compute_v3_meta_factors(
+            df=df,
+            financial_quarterly=financial_quarterly,
+            config=config,
+            factor_names=v3_needs,
+            shared_cache=shared_cache,
+        )
 
     drop_temporary_columns(df)
 
@@ -1353,7 +1411,7 @@ def build_limitup_recency20(df: pd.DataFrame, config: FactorPanelConfig) -> pd.S
     Larger = more recent limit-up.  No limit-up in 20d → 0.
     """
     stock = df[config.stock_col]
-    is_lu = df["limit_status"].eq(1)
+    is_lu = df["limit_status"].isin([2, 3])
 
     def _days_since(x: pd.Series) -> pd.Series:
         arr = x.to_numpy(dtype=bool)
@@ -1530,15 +1588,17 @@ def compute_tech24_factors(
 
     if "F046LIMITUP20" in needs:
         print_factor_progress("F046LIMITUP20", "limitup20")
-        df["F046LIMITUP20_raw"] = g["limit_status"].transform(lambda x: (x == 1).rolling(20, min_periods=5).sum())
+        df["F046LIMITUP20_raw"] = g["limit_status"].transform(
+            lambda x: x.isin([2, 3]).rolling(20, min_periods=5).sum())
 
     if "F047LIMITDN20" in needs:
         print_factor_progress("F047LIMITDN20", "limitdn20")
-        df["F047LIMITDN20_raw"] = g["limit_status"].transform(lambda x: (x == -1).rolling(20, min_periods=5).sum())
+        df["F047LIMITDN20_raw"] = g["limit_status"].transform(
+            lambda x: x.isin([5, 6]).rolling(20, min_periods=5).sum())
 
     if "F048LIMITSTREAKUP" in needs:
         print_factor_progress("F048LIMITSTREAKUP", "limitstreakup")
-        is_limit = df["limit_status"] == 1
+        is_limit = df["limit_status"].isin([2, 3])
         streak = is_limit.groupby(df[config.stock_col]).transform(lambda x: x * (x.groupby((x != x.shift()).cumsum()).cumcount() + 1))
         df["F048LIMITSTREAKUP_raw"] = streak
 
@@ -1558,6 +1618,7 @@ def build_ttm_factor_raws(
     base_panel: pd.DataFrame,
     financial_quarterly: pd.DataFrame,
     config: FactorPanelConfig,
+    shared_cache: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
     """
     Compute TTM-based raw factors.
@@ -1572,58 +1633,10 @@ def build_ttm_factor_raws(
     """
 
     base = standardize_panel_keys(base_panel, config)
-    fin = standardize_financial_keys(financial_quarterly, config)
-
-    # Only standard quarter-end reports participate in TTM.
-    fin["_accper_m"] = fin["accper"].dt.month
-    fin = fin[fin["_accper_m"].isin({3, 6, 9, 12})].copy()
-    fin = fin.drop(columns=["_accper_m"])
-
-    cumulative_cols = [
-        "revenue_total",
-        "cost_revenue",
-        "net_profit_parent",
-        "cf_operating",
-    ]
-    cumulative_cols = [col for col in cumulative_cols if col in fin.columns]
-
-    fin = cumulative_to_single_quarter(fin, cumulative_cols)
-
-    ttm_specs = {
-        "revenue_total": "revenue_ttm",
-        "cost_revenue": "cost_revenue_ttm",
-        "net_profit_parent": "np_ttm",
-        "cf_operating": "cf_operating_ttm",
-    }
-
-    for src_col, ttm_col in ttm_specs.items():
-        sq_col = f"{src_col}_sq"
-        if sq_col in fin.columns:
-            fin[ttm_col] = compute_ttm(fin, sq_col)
-
-    fin = fin.sort_values([config.stock_col, "accper"]).reset_index(drop=True)
-
-    # YoY / lag-4-quarter fields.
-    if "revenue_ttm" in fin.columns:
-        prev = fin.groupby(config.stock_col)["revenue_ttm"].shift(4)
-        fin["revenue_ttm_yoy"] = (
-            (fin["revenue_ttm"] - prev) / prev.abs().where(prev.abs() > 1e-8)
-        )
-
-    if "total_assets" in fin.columns:
-        ta_lag4 = fin.groupby(config.stock_col)["total_assets"].shift(4)
-        fin["total_assets_lag4q"] = ta_lag4
-        fin["total_assets_yoy"] = (
-            (fin["total_assets"] - ta_lag4)
-            / ta_lag4.abs().where(ta_lag4.abs() > 1e-8)
-        )
-
-    if "equity_parent" in fin.columns:
-        ep_lag4 = fin.groupby(config.stock_col)["equity_parent"].shift(4)
-        fin["equity_parent_yoy"] = (
-            (fin["equity_parent"] - ep_lag4)
-            / ep_lag4.abs().where(ep_lag4.abs() > 1e-8)
-        )
+    # Quarterly prep (alias normalization, quarter filter, cumulative->single
+    # quarter, 4Q TTM, YoY/lags) is shared with F088-F100 and F106; it used to
+    # be repeated here and dominated the factor-engine runtime.
+    fin = build_quarterly_ttm_raws(financial_quarterly, config, shared_cache)
 
     keep_cols = [
         config.stock_col,
@@ -1802,6 +1815,45 @@ def cumulative_to_single_quarter(
     """
 
     fin = fin.sort_values(["stock_id", "accper"]).reset_index(drop=True)
+    accper = pd.DatetimeIndex(fin["accper"])
+    months = accper.month.to_numpy()
+    years = accper.year.to_numpy()
+    stock = fin["stock_id"].to_numpy()
+    # Previous row within the same (stock, fiscal year): exact equivalent of
+    # the legacy per-stock/per-row loop's i-1 access on the accper-sorted
+    # frame.  Pure numpy, computed once for all columns.
+    prev_idx = np.full(len(fin), -1, dtype=np.int64)
+    same_prev = (stock[1:] == stock[:-1]) & (years[1:] == years[:-1])
+    prev_idx[1:] = np.where(same_prev, np.arange(len(fin) - 1), -1)
+    has_prev = prev_idx >= 0
+    for col in value_cols:
+        sq = np.full(len(fin), np.nan, dtype=float)
+        vals = fin[col].to_numpy(dtype=float)
+        q1 = months == 3
+        sq[q1] = vals[q1]
+        prev_vals = np.full(len(fin), np.nan, dtype=float)
+        prev_vals[has_prev] = vals[prev_idx[has_prev]]
+        prev_months = np.full(len(fin), np.nan, dtype=float)
+        prev_months[has_prev] = months[prev_idx[has_prev]]
+        for month, expected_prev in ((6, 3), (9, 6), (12, 9)):
+            mask = (
+                (months == month)
+                & (prev_months == expected_prev)
+                & np.isfinite(vals)
+                & np.isfinite(prev_vals)
+            )
+            sq[mask] = vals[mask] - prev_vals[mask]
+        fin[f"{col}_sq"] = sq
+    return fin
+
+
+def cumulative_to_single_quarter_legacy(
+    fin: pd.DataFrame,
+    value_cols: list[str],
+) -> pd.DataFrame:
+    """Legacy per-stock/per-row implementation, frozen as parity oracle."""
+
+    fin = fin.sort_values(["stock_id", "accper"]).reset_index(drop=True)
 
     for col in value_cols:
         fin[f"{col}_sq"] = np.nan
@@ -1841,20 +1893,205 @@ def compute_ttm(fin: pd.DataFrame, col_sq: str) -> pd.Series:
     """Compute rolling 4-quarter TTM from single-quarter values."""
 
     result = pd.Series(np.nan, index=fin.index, dtype=float)
-
-    for stock_id, group in fin.groupby("stock_id", sort=False):
-        group = group.sort_values("available_date")
-        vals = group[col_sq].to_numpy(dtype=float)
-        ttm = np.full(len(vals), np.nan, dtype=float)
-
-        for i in range(len(vals)):
-            window = vals[max(0, i - 3): i + 1]
-            if len(window) >= 4 and np.isfinite(window).all():
-                ttm[i] = window.sum()
-
-        result.loc[group.index] = ttm
-
+    if fin.empty or col_sq not in fin.columns:
+        return result
+    work = fin[["stock_id", "available_date", col_sq]].copy()
+    work["_row"] = np.arange(len(work))
+    # Replicate the legacy per-stock sort exactly (same pandas sort call).
+    pieces = [
+        work.iloc[gpos].sort_values("available_date")
+        for gpos in work.groupby("stock_id", sort=False).indices.values()
+    ]
+    sorted_work = pd.concat(pieces) if pieces else work.iloc[:0]
+    vals = sorted_work[col_sq].to_numpy(dtype=float)
+    ttm = np.full(len(sorted_work), np.nan, dtype=float)
+    # Per-stock sliding 4-quarter windows; numpy sum over the window matches
+    # the legacy window.sum() bit-for-bit (pandas rolling().sum() differs at
+    # ULP level due to a different reduction order).
+    for gpos in sorted_work.groupby("stock_id", sort=False).indices.values():
+        gv = vals[gpos]
+        if len(gv) < 4:
+            continue
+        sw = np.lib.stride_tricks.sliding_window_view(gv, 4)
+        sums = sw.sum(axis=1)
+        ok = np.isfinite(sw).sum(axis=1) == 4
+        ttm[gpos[3:]] = np.where(ok, sums, np.nan)
+    result.iloc[sorted_work["_row"].to_numpy()] = ttm
     return result
+
+
+def build_quarterly_ttm_raws(
+    financial_quarterly: pd.DataFrame,
+    config: FactorPanelConfig,
+    shared_cache: dict[str, Any] | None = None,
+) -> pd.DataFrame:
+    """Quarterly sq/TTM/helper table shared by old TTM, F088-F100 and F106.
+
+    Computes the full quarterly prep (alias normalization, quarter-end filter,
+    cumulative -> single quarter, 4Q TTM, v2 rolling helpers, old-TTM
+    YoY/lags) once per engine run under
+    ``shared_cache["quarterly_ttm_raws"]``.  The three consumers previously
+    repeated the same prep independently, which dominated the factor-engine
+    runtime in the 2026-08-12 profile.
+    """
+    if shared_cache is not None:
+        cached = shared_cache.get("quarterly_ttm_raws")
+        if cached is not None:
+            return cached
+
+    fin = standardize_financial_keys(financial_quarterly, config)
+    fin = normalize_financial_aliases(fin)
+    fin["_accper_m"] = fin["accper"].dt.month
+    fin = fin[fin["_accper_m"].isin({3, 6, 9, 12})].drop(
+        columns=["_accper_m"],
+    ).copy()
+    fin = fin.sort_values([config.stock_col, "accper"]).reset_index(drop=True)
+
+    # Union of flow columns across the three consumers (each column is
+    # processed independently, so order and duplicates are harmless).
+    flow_cols = [
+        "revenue_total", "cost_revenue", "net_profit_parent", "cf_operating",
+        "cf_sales_cash", "cf_capex", "cf_borrow", "cf_repay_debt",
+        "cf_equity_issue", "cf_dividend_paid", "revenue", "net_profit",
+        "operating_profit", "finance_expense", "income_tax",
+    ]
+    flow_cols = [c for c in dict.fromkeys(flow_cols) if c in fin.columns]
+    fin = cumulative_to_single_quarter(fin, flow_cols)
+    # Batched 4Q TTM: sort by (stock, available_date) once, then compute all
+    # columns together.  Per-column numpy sums and the all-finite guard are
+    # identical to compute_ttm() (bit-exact; pandas rolling would differ at
+    # ULP level).
+    sq_cols = [f"{col}_sq" for col in flow_cols if f"{col}_sq" in fin.columns]
+    if sq_cols:
+        work = fin[["stock_id", "available_date"]].copy()
+        work["_row"] = np.arange(len(work))
+        pieces = [
+            work.iloc[gpos].sort_values("available_date")
+            for gpos in work.groupby("stock_id", sort=False).indices.values()
+        ]
+        sorted_work = pd.concat(pieces) if pieces else work.iloc[:0]
+        rows = sorted_work["_row"].to_numpy()
+        vals2d = fin[sq_cols].to_numpy(dtype=float)[rows]
+        ttm_sorted = np.full((len(sorted_work), len(sq_cols)), np.nan)
+        for gpos in sorted_work.groupby("stock_id", sort=False).indices.values():
+            m = len(gpos)
+            if m < 4:
+                continue
+            sw = np.lib.stride_tricks.sliding_window_view(
+                vals2d[gpos], 4, axis=0,
+            )
+            # Output shape is (m-3, n_cols, 4): the window axis is last.
+            sums = sw.sum(axis=-1)
+            ok = np.isfinite(sw).sum(axis=-1) == 4
+            ttm_sorted[gpos[3:], :] = np.where(ok, sums, np.nan)
+        out2d = np.full((len(fin), len(sq_cols)), np.nan)
+        out2d[rows] = ttm_sorted
+        for j, sq_col in enumerate(sq_cols):
+            fin[f"_ttm_{sq_col[:-3]}"] = out2d[:, j]
+
+    # Old-TTM naming (identical values to the _ttm_<alias> columns).
+    for old_src, old_ttm in (
+        ("revenue_total", "revenue_ttm"),
+        ("cost_revenue", "cost_revenue_ttm"),
+        ("net_profit_parent", "np_ttm"),
+        ("cf_operating", "cf_operating_ttm"),
+    ):
+        src = f"_ttm_{old_src}"
+        if src in fin.columns:
+            fin[old_ttm] = fin[src]
+
+    # F088-F100 quarterly helpers (identical code/order to the former
+    # build_v2_financial_factor_raws prep, which ran on the accper-sorted
+    # frame).
+    group = fin.groupby(config.stock_col, sort=False)
+    if "net_profit_sq" in fin.columns and "cf_operating_sq" in fin.columns:
+        x = group["net_profit_sq"].shift(1)
+        y = fin["cf_operating_sq"]
+        w, minp = 16, 8
+        valid = x.notna() & y.notna()
+        xv = x.where(valid)
+        yv = y.where(valid)
+        cnt = (
+            valid.astype(float)
+            .groupby(fin[config.stock_col])
+            .transform(lambda s: s.rolling(w, min_periods=minp).sum())
+            .clip(lower=1)
+        )
+        sx = xv.groupby(fin[config.stock_col]).transform(
+            lambda s: s.rolling(w, min_periods=minp).sum()
+        )
+        sy = yv.groupby(fin[config.stock_col]).transform(
+            lambda s: s.rolling(w, min_periods=minp).sum()
+        )
+        sxy = (xv * yv).groupby(fin[config.stock_col]).transform(
+            lambda s: s.rolling(w, min_periods=minp).sum()
+        )
+        sx2 = (xv * xv).groupby(fin[config.stock_col]).transform(
+            lambda s: s.rolling(w, min_periods=minp).sum()
+        )
+        cov = sxy / cnt - (sx / cnt) * (sy / cnt)
+        var = (sx2 / cnt - (sx / cnt) ** 2).clip(lower=0)
+        fin["_q_crr"] = cov / np.maximum(var, 1e-12)
+
+    if "_ttm_cf_operating" in fin.columns and "total_assets" in fin.columns:
+        ratio = fin["_ttm_cf_operating"] / np.maximum(fin["total_assets"], 1e-8)
+        fin["_q_cf_vol"] = -ratio.groupby(
+            fin[config.stock_col],
+        ).transform(lambda s: s.rolling(16, min_periods=8).std())
+
+    if "_ttm_net_profit" in fin.columns and "total_assets" in fin.columns:
+        ratio = fin["_ttm_net_profit"] / np.maximum(fin["total_assets"], 1e-8)
+        fin["_q_earn_stab"] = -ratio.groupby(
+            fin[config.stock_col],
+        ).transform(lambda s: s.rolling(16, min_periods=8).std())
+
+    if "_ttm_revenue" in fin.columns:
+        rev_lag4 = fin.groupby(config.stock_col)["_ttm_revenue"].shift(4)
+        fin["_rev_ttm_yoy"] = (
+            (fin["_ttm_revenue"] - rev_lag4)
+            / np.maximum(np.abs(rev_lag4), 1e-8)
+        )
+
+    if "receivables" in fin.columns:
+        ar_lag4 = fin.groupby(config.stock_col)["receivables"].shift(4)
+        fin["_ar_yoy"] = (
+            (fin["receivables"] - ar_lag4)
+            / np.maximum(np.abs(ar_lag4), 1e-8)
+        )
+
+    if "inventory" in fin.columns:
+        inv_lag4 = fin.groupby(config.stock_col)["inventory"].shift(4)
+        fin["_inv_yoy"] = (
+            (fin["inventory"] - inv_lag4)
+            / np.maximum(np.abs(inv_lag4), 1e-8)
+        )
+
+    # Old-TTM YoY / lag fields (identical code/order to the former
+    # build_ttm_factor_raws prep on the accper-sorted frame).
+    if "revenue_ttm" in fin.columns:
+        prev = fin.groupby(config.stock_col)["revenue_ttm"].shift(4)
+        fin["revenue_ttm_yoy"] = (
+            (fin["revenue_ttm"] - prev) / prev.abs().where(prev.abs() > 1e-8)
+        )
+
+    if "total_assets" in fin.columns:
+        ta_lag4 = fin.groupby(config.stock_col)["total_assets"].shift(4)
+        fin["total_assets_lag4q"] = ta_lag4
+        fin["total_assets_yoy"] = (
+            (fin["total_assets"] - ta_lag4)
+            / ta_lag4.abs().where(ta_lag4.abs() > 1e-8)
+        )
+
+    if "equity_parent" in fin.columns:
+        ep_lag4 = fin.groupby(config.stock_col)["equity_parent"].shift(4)
+        fin["equity_parent_yoy"] = (
+            (fin["equity_parent"] - ep_lag4)
+            / ep_lag4.abs().where(ep_lag4.abs() > 1e-8)
+        )
+
+    if shared_cache is not None:
+        shared_cache["quarterly_ttm_raws"] = fin
+    return fin
 
 
 def forward_fill_quarterly_to_daily(
@@ -1863,41 +2100,59 @@ def forward_fill_quarterly_to_daily(
     config: FactorPanelConfig,
     value_cols: Sequence[str],
 ) -> pd.DataFrame:
-    """Forward-fill quarterly values to daily rows by available_date."""
+    """Forward-fill quarterly values to daily rows by available_date.
+
+    P1 optimization (2026-08-12): pre-group both frames once, per-stock
+    searchsorted on only its own quarterly rows, one global match index, then
+    bulk-assign all value columns. Same PIT semantics as the legacy loop
+    (available_date <= time, side="right" - 1, stock-isolated).
+    """
 
     daily = standardize_panel_keys(daily, config)
     quarterly = quarterly.copy()
     quarterly[config.stock_col] = quarterly[config.stock_col].astype(str).str.strip().str.zfill(6)
     quarterly["available_date"] = pd.to_datetime(quarterly["available_date"]).dt.normalize()
+    # Defensive dedup: callers already sort by available_date+accper and keep
+    # last, but enforce it here so duplicate (stock, available_date) rows
+    # cannot introduce ambiguity (matches the legacy last-row pick).
+    if "accper" in quarterly.columns:
+        quarterly = quarterly.sort_values(
+            [config.stock_col, "available_date", "accper"],
+        ).drop_duplicates(
+            [config.stock_col, "available_date"], keep="last",
+        ).reset_index(drop=True)
+    else:
+        quarterly = quarterly.sort_values(
+            [config.stock_col, "available_date"], kind="stable",
+        ).drop_duplicates(
+            [config.stock_col, "available_date"], keep="last",
+        ).reset_index(drop=True)
 
-    result_parts = []
+    daily_out = daily.copy()
+    daily_dates = daily_out[config.date_col].to_numpy(dtype="datetime64[ns]")
+    fin_dates = quarterly["available_date"].to_numpy(dtype="datetime64[ns]")
+    daily_groups = daily_out.groupby(config.stock_col, sort=False).indices
+    fin_groups = quarterly.groupby(config.stock_col, sort=False).indices
 
-    for stock_id, group in daily.groupby(config.stock_col, sort=False):
-        group = group.copy()
-        stock_fin = quarterly[quarterly[config.stock_col] == stock_id].sort_values("available_date")
-
-        for col in value_cols:
-            group[col] = np.nan
-
-        if stock_fin.empty:
-            result_parts.append(group)
+    matched = np.full(len(daily_out), -1, dtype=np.int64)
+    for stock_id, dpos in daily_groups.items():
+        fpos = fin_groups.get(stock_id)
+        if fpos is None:
             continue
+        k = np.searchsorted(
+            fin_dates[fpos], daily_dates[dpos], side="right",
+        ) - 1
+        valid = k >= 0
+        matched[dpos[valid]] = fpos[k[valid]]
 
-        daily_dates = group[config.date_col].to_numpy()
-        fin_dates = stock_fin["available_date"].to_numpy()
-
-        idx = np.searchsorted(fin_dates, daily_dates, side="right") - 1
-        valid = idx >= 0
-
-        for col in value_cols:
-            values = np.full(len(group), np.nan, dtype=float)
-            source_values = stock_fin[col].to_numpy(dtype=float)
-            values[valid] = source_values[idx[valid]]
-            group[col] = values
-
-        result_parts.append(group)
-
-    return pd.concat(result_parts, ignore_index=True)
+    valid_match = matched >= 0
+    for col in value_cols:
+        values = np.full(len(daily_out), np.nan, dtype=float)
+        values[valid_match] = quarterly[col].to_numpy(dtype=float)[
+            matched[valid_match]
+        ]
+        daily_out[col] = values
+    return daily_out.reset_index(drop=True)
 
 
 
@@ -1928,6 +2183,7 @@ def build_v2_financial_factor_raws(
     financial_quarterly: pd.DataFrame,
     config: FactorPanelConfig,
     factor_names: Sequence[str],
+    shared_cache: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
     """Build F088CF_SALES_Q-F100INV_MINUS_REV raw factor columns from financial_quarterly_panel.
 
@@ -1938,64 +2194,19 @@ def build_v2_financial_factor_raws(
     """
     requested = set(factor_names)
     base = standardize_panel_keys(base_panel, config)
-    fin = normalize_financial_aliases(standardize_financial_keys(financial_quarterly, config))
+    # Quarterly prep is shared with old TTM and F106 (see
+    # build_quarterly_ttm_raws); this builder only PIT-fills and computes
+    # factor formulas against its own band rows.
+    fin = build_quarterly_ttm_raws(financial_quarterly, config, shared_cache)
 
-    fin["_accper_m"] = fin["accper"].dt.month
-    fin = fin[fin["_accper_m"].isin({3, 6, 9, 12})].drop(columns=["_accper_m"]).copy()
-    fin = fin.sort_values([config.stock_col, "accper"]).reset_index(drop=True)
-
-    flow_cols = [
-        "cf_sales_cash", "cf_operating", "cf_capex", "cf_borrow", "cf_repay_debt",
-        "cf_equity_issue", "cf_dividend_paid", "revenue", "net_profit",
-        "operating_profit", "finance_expense", "income_tax",
+    fill_cols = [
+        c for c in fin.columns
+        if c.startswith("_ttm_") or c.startswith("_q_")
+        or c in {
+            "_rev_ttm_yoy", "_ar_yoy", "_inv_yoy", "total_assets",
+            "receivables", "inventory", "payables_trade", "equity_parent",
+        }
     ]
-    flow_cols = [c for c in flow_cols if c in fin.columns]
-    fin = cumulative_to_single_quarter(fin, flow_cols)
-
-    for col in flow_cols:
-        sq_col = f"{col}_sq"
-        if sq_col in fin.columns:
-            fin[f"_ttm_{col}"] = compute_ttm(fin, sq_col)
-
-    # Quarterly helper metrics.
-    group = fin.groupby(config.stock_col, sort=False)
-    if "net_profit_sq" in fin.columns and "cf_operating_sq" in fin.columns:
-        x = group["net_profit_sq"].shift(1)
-        y = fin["cf_operating_sq"]
-        w, minp = 16, 8
-        valid = x.notna() & y.notna()
-        xv = x.where(valid)
-        yv = y.where(valid)
-        cnt = valid.astype(float).groupby(fin[config.stock_col]).transform(lambda s: s.rolling(w, min_periods=minp).sum()).clip(lower=1)
-        sx = xv.groupby(fin[config.stock_col]).transform(lambda s: s.rolling(w, min_periods=minp).sum())
-        sy = yv.groupby(fin[config.stock_col]).transform(lambda s: s.rolling(w, min_periods=minp).sum())
-        sxy = (xv*yv).groupby(fin[config.stock_col]).transform(lambda s: s.rolling(w, min_periods=minp).sum())
-        sx2 = (xv*xv).groupby(fin[config.stock_col]).transform(lambda s: s.rolling(w, min_periods=minp).sum())
-        cov = sxy / cnt - (sx / cnt) * (sy / cnt)
-        var = (sx2 / cnt - (sx / cnt)**2).clip(lower=0)
-        fin["_q_crr"] = cov / np.maximum(var, 1e-12)
-
-    if "_ttm_cf_operating" in fin.columns and "total_assets" in fin.columns:
-        ratio = fin["_ttm_cf_operating"] / np.maximum(fin["total_assets"], 1e-8)
-        fin["_q_cf_vol"] = -ratio.groupby(fin[config.stock_col]).transform(lambda s: s.rolling(16, min_periods=8).std())
-
-    if "_ttm_net_profit" in fin.columns and "total_assets" in fin.columns:
-        ratio = fin["_ttm_net_profit"] / np.maximum(fin["total_assets"], 1e-8)
-        fin["_q_earn_stab"] = -ratio.groupby(fin[config.stock_col]).transform(lambda s: s.rolling(16, min_periods=8).std())
-
-    if "_ttm_revenue" in fin.columns:
-        rev_lag4 = fin.groupby(config.stock_col)["_ttm_revenue"].shift(4)
-        fin["_rev_ttm_yoy"] = (fin["_ttm_revenue"] - rev_lag4) / np.maximum(np.abs(rev_lag4), 1e-8)
-
-    if "receivables" in fin.columns:
-        ar_lag4 = fin.groupby(config.stock_col)["receivables"].shift(4)
-        fin["_ar_yoy"] = (fin["receivables"] - ar_lag4) / np.maximum(np.abs(ar_lag4), 1e-8)
-
-    if "inventory" in fin.columns:
-        inv_lag4 = fin.groupby(config.stock_col)["inventory"].shift(4)
-        fin["_inv_yoy"] = (fin["inventory"] - inv_lag4) / np.maximum(np.abs(inv_lag4), 1e-8)
-
-    fill_cols = [c for c in fin.columns if c.startswith("_ttm_") or c.startswith("_q_") or c in {"_rev_ttm_yoy", "_ar_yoy", "_inv_yoy", "total_assets", "receivables", "inventory", "payables_trade", "equity_parent"}]
     quarterly = fin[[config.stock_col, "available_date", "accper"] + fill_cols].copy()
     quarterly = quarterly.sort_values([config.stock_col, "available_date", "accper"]).drop_duplicates([config.stock_col, "available_date"], keep="last")
 
@@ -2075,11 +2286,206 @@ def build_targets(df: pd.DataFrame, config: FactorPanelConfig) -> pd.DataFrame:
 # ---------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------
+# V3 meta/event factors (F101-F106)
+# ---------------------------------------------------------------------
+
+_FORECAST_EXPIRY_DAYS = 63   # ~1 quarter; 20-day expiry made F101/F102 >89% zeros
+_FORECAST_DECAY = 20.0
+_HOLDER_MAX_AGE_DAYS = 180
+
+
+def _days_since(df: pd.DataFrame, ts_col: str, config: FactorPanelConfig) -> pd.Series:
+    ts = pd.to_datetime(df[ts_col], errors="coerce")
+    return (pd.to_datetime(df[config.date_col]) - ts).dt.days
+
+
+def _decay_and_expire(
+    base: pd.Series,
+    age: pd.Series,
+    expiry_days: int,
+    decay: float,
+) -> pd.Series:
+    """Keep the event signal for expiry_days, decaying as exp(-age/decay)."""
+    active = age.notna() & (age >= 0) & (age <= expiry_days)
+    return base.mul(np.exp(-age / decay)).where(active)
+
+
+def build_forecast_earn(df: pd.DataFrame, config: FactorPanelConfig) -> pd.Series:
+    """F101: (NP_mid - NP_last) / max(|NP_last|, eps), decayed after announcement."""
+    age = _days_since(df, "forecast_ann_ts", config)
+    denom = df["forecast_np_last"].abs().clip(lower=1e-3)
+    base = (df["forecast_np_mid"] - df["forecast_np_last"]) / denom
+    return _decay_and_expire(base, age, _FORECAST_EXPIRY_DAYS, _FORECAST_DECAY)
+
+
+def build_express_revision(df: pd.DataFrame, config: FactorPanelConfig) -> pd.Series:
+    """F102: (NP_express - NP_forecast_mid) / max(|mid|, eps), else yoy fallback."""
+    age = _days_since(df, "express_ann_ts", config)
+    denom = df["express_fc_mid"].abs().clip(lower=1e-3)
+    rev = (df["express_np"] - df["express_fc_mid"]) / denom
+    fallback = df["express_yoy"].div(100.0).clip(-3.0, 3.0)
+    base = rev.where(df["express_fc_mid"].notna(), fallback)
+    return _decay_and_expire(base, age, _FORECAST_EXPIRY_DAYS, _FORECAST_DECAY)
+
+
+def build_holder_conc(df: pd.DataFrame, config: FactorPanelConfig) -> pd.Series:
+    """F103: -dlog(holder_num) between consecutive announcements, valid 180d."""
+    age = _days_since(df, "holder_ann_ts", config)
+    h = df["holder_num"].astype(float)
+    hp = df["holder_num_prev"].astype(float)
+    valid = h.gt(0) & hp.gt(0) & age.notna() & (age >= 0) & (age <= _HOLDER_MAX_AGE_DAYS)
+    return (-(np.log(h) - np.log(hp))).where(valid)
+
+
+def build_unlock_pressure(df: pd.DataFrame, config: FactorPanelConfig) -> pd.Series:
+    """F104: announced unlocks in (t, t+60d] / free_share; strictly 0 when none."""
+    free = df["free_share"].astype(float)
+    denom = free.where(free > 0)
+    return (df["unlock_share_60d"].astype(float) / denom).fillna(0.0)
+
+
+def _fill_industry_median(
+    df: pd.DataFrame,
+    values: pd.Series,
+    config: FactorPanelConfig,
+) -> pd.Series:
+    """Fill missing with per-(date, industry) median, else 0 (neutral)."""
+    if "industry_sw" not in df.columns:
+        return values.fillna(0.0)
+    work = pd.DataFrame({
+        config.date_col: df[config.date_col],
+        "_ind": df["industry_sw"],
+        "_v": values,
+    })
+    med = work.groupby([config.date_col, "_ind"])["_v"].transform("median")
+    return values.fillna(med).fillna(0.0)
+
+
+def build_goodwill_asset(df: pd.DataFrame, config: FactorPanelConfig) -> pd.Series:
+    """F105: goodwill / total_assets (industry-median filled)."""
+    ta = df["total_assets"].astype(float)
+    val = df["goodwill"].astype(float) / ta.where(ta > 0)
+    return _fill_industry_median(df, val, config)
+
+
+def build_fixed_asset_turn_quarterly(
+    df: pd.DataFrame,
+    financial_quarterly: pd.DataFrame,
+    config: FactorPanelConfig,
+    shared_cache: dict[str, Any] | None = None,
+) -> pd.Series:
+    """F106 quarterly-TTM caliber (2026-08-11 fix), kept as legacy reference.
+
+    log1p(TTM revenue / avg(fix_assets, fix_assets_lag)), industry-filled.
+    TTM revenue is built quarterly-first (cumulative -> single quarter -> 4Q
+    TTM, same caliber as F088-F100, shared via build_quarterly_ttm_raws) and
+    PIT-forward-filled by available_date.  This caliber is NOT the production
+    one since 2026-08-13 (see build_fixed_asset_turn) but is preserved for
+    A/B comparison with the restored legacy daily-diff factor.
+    """
+    fin = build_quarterly_ttm_raws(financial_quarterly, config, shared_cache)
+    if "_ttm_revenue" not in fin.columns:
+        denom = (df["fix_assets"].astype(float) + df["fix_assets_lag"].astype(float)) / 2.0
+        return _fill_industry_median(
+            df, pd.Series(np.nan, index=df.index), config,
+        )
+    quarterly = fin[[config.stock_col, "available_date", "_ttm_revenue"]].copy()
+    quarterly = quarterly.dropna(subset=["_ttm_revenue"])
+    daily = df[[config.date_col, config.stock_col]].copy()
+    daily["_row"] = np.arange(len(daily))
+    filled = forward_fill_quarterly_to_daily(
+        daily, quarterly, config, ["_ttm_revenue"],
+    )
+    ttm = filled.sort_values("_row")["_ttm_revenue"].to_numpy()
+    denom = (df["fix_assets"].astype(float) + df["fix_assets_lag"].astype(float)) / 2.0
+    turn = ttm / denom.where(denom > 0)
+    val = np.log1p(np.maximum(turn, 0.0))
+    return _fill_industry_median(df, val, config)
+
+
+def build_fixed_asset_turn(
+    df: pd.DataFrame,
+    financial_quarterly: pd.DataFrame,
+    config: FactorPanelConfig,
+    shared_cache: dict[str, Any] | None = None,
+) -> pd.Series:
+    """F106 legacy daily-diff caliber (restored 2026-08-13, stable version).
+
+    Restores the pre-fix fallback: revenue is a daily-ffilled financial
+    field, so the old code differenced adjacent *trading days* and rolled a
+    4-trading-day sum — a short-lived shock rather than the quarterly TTM.
+    The old 886 models were trained on this caliber; restoring it keeps live
+    input consistent with the frozen model set.  Implemented vectorized with
+    groupby.rolling (C-level) — no per-stock Python lambda loop.
+
+    Reference: mds/F106_LEGACY_RESTORE_20260813.md.
+    """
+    work = df.sort_values(
+        [config.stock_col, config.date_col],
+    ).reset_index(drop=True)
+    prev = work.groupby(config.stock_col, sort=False)["revenue"].shift(1)
+    sq = work["revenue"] - prev
+    is_q1 = pd.to_datetime(work[config.date_col]).dt.quarter == 1
+    sq = sq.where(~(is_q1 | prev.isna()), work["revenue"])
+    ttm = (
+        sq.groupby(work[config.stock_col], sort=False)
+        .rolling(4, min_periods=1)
+        .sum()
+        .reset_index(level=0, drop=True)
+        .to_numpy()
+    )
+    denom = (
+        df["fix_assets"].astype(float)
+        + df["fix_assets_lag"].astype(float)
+    ) / 2.0
+    turn = pd.Series(ttm, index=df.index) / denom.where(denom > 0)
+    val = np.log1p(np.maximum(turn, 0.0))
+    return _fill_industry_median(df, val, config)
+
+
+def compute_v3_meta_factors(
+    df: pd.DataFrame,
+    financial_quarterly: pd.DataFrame,
+    config: FactorPanelConfig,
+    factor_names: set[str],
+    shared_cache: dict[str, Any] | None = None,
+) -> None:
+    """Compute F101-F106 raw columns in place."""
+    if "F101FORECAST_EARN" in factor_names:
+        print_factor_progress("F101FORECAST_EARN", "forecast")
+        df["F101FORECAST_EARN_raw"] = build_forecast_earn(df, config)
+    if "F102EXPRESS_REVISION" in factor_names:
+        print_factor_progress("F102EXPRESS_REVISION", "express")
+        df["F102EXPRESS_REVISION_raw"] = build_express_revision(df, config)
+    if "F103HOLDER_CONC" in factor_names:
+        print_factor_progress("F103HOLDER_CONC", "holder")
+        df["F103HOLDER_CONC_raw"] = build_holder_conc(df, config)
+    if "F104UNLOCK_PRESSURE_60" in factor_names:
+        print_factor_progress("F104UNLOCK_PRESSURE_60", "unlock")
+        df["F104UNLOCK_PRESSURE_60_raw"] = build_unlock_pressure(df, config)
+    if "F105GOODWILL_ASSET" in factor_names:
+        print_factor_progress("F105GOODWILL_ASSET", "goodwill")
+        df["F105GOODWILL_ASSET_raw"] = build_goodwill_asset(df, config)
+    if "F106FIXED_ASSET_TURN" in factor_names:
+        print_factor_progress("F106FIXED_ASSET_TURN", "fixed_asset")
+        df["F106FIXED_ASSET_TURN_raw"] = build_fixed_asset_turn(
+            df, financial_quarterly, config, shared_cache,
+        )
+
+
+NAN_FILL_ALERT_RATIO = 0.30
+NAN_FILL_RAISE_RATIO = 0.95
+EVENT_SPARSE_FACTORS = frozenset({"F101FORECAST_EARN", "F102EXPRESS_REVISION", "F103HOLDER_CONC"})
+EVENT_SPARSE_RAISE_RATIO = 0.999
+
+
 def winsorize_zscore(
     df: pd.DataFrame,
     factor_names: list[str],
     config: FactorPanelConfig,
     target_dates: pd.DatetimeIndex | None = None,
+    allow_missing: frozenset[str] = frozenset(),
 ) -> pd.DataFrame:
     """
     Cross-sectional winsorize and z-score.
@@ -2103,19 +2509,38 @@ def winsorize_zscore(
         raw_col = f"{name}_raw"
 
         if raw_col not in df.columns:
-            print(f"    [WARNING] {raw_col} not found, skipping")
-            continue
+            if name in allow_missing:
+                print(f"    [SKIP] {raw_col} missing (explicitly allowed)")
+                continue
+            raise KeyError(
+                f"winsorize_zscore: required column {raw_col!r} is missing for "
+                f"factor {name} (panel has {len(df.columns)} columns). A skipped "
+                "factor silently drops out of the model input; pass it through "
+                "allow_missing only when the factor is intentionally absent."
+            )
 
         if name in categorical_factors:
             df[name] = df[raw_col]
             continue
 
-        work = df[[dates_col, raw_col]].copy()
+        work_cols = [dates_col, raw_col]
+        if (
+            config.industry_col
+            and config.industry_col in df.columns
+            and name in neutralize_set
+        ):
+            work_cols.append(config.industry_col)
+        work = df[work_cols].copy()
         work["_idx"] = np.arange(len(work))
         if live_mode:
             live_mask = work[dates_col].isin(target_dates)
             if not live_mask.any():
                 continue
+            # Restrict statistics to target dates only (P1): cross-sectional
+            # quantiles/mean/std are per-date independent; dropping non-target
+            # dates does not change target-date values but cuts the work by
+            # ~len(history)/1.
+            work = work.loc[live_mask].copy()
 
         q_lower = work.groupby(dates_col, sort=False)[raw_col].quantile(
             config.winsorize_lower,
@@ -2133,10 +2558,9 @@ def winsorize_zscore(
             and config.industry_col in df.columns
             and name in neutralize_set
         ):
-            has_industry = df[config.industry_col].notna().values
+            has_industry = work[config.industry_col].notna().values
             if has_industry.any():
                 group_keys = [dates_col, config.industry_col]
-                work["_ind"] = df.loc[has_industry, config.industry_col]
                 mu_ind = work.loc[has_industry].groupby(group_keys)["_w"].transform("mean")
                 sd_ind = work.loc[has_industry].groupby(group_keys)["_w"].transform("std")
                 work.loc[has_industry, "_w"] = (
@@ -2146,12 +2570,30 @@ def winsorize_zscore(
         mu = work.groupby(dates_col)["_w"].transform("mean")
         sd = work.groupby(dates_col)["_w"].transform("std")
         z = (work["_w"] - mu) / sd.where(sd > 1e-10, 1.0)
+        nan_share = float(z.isna().mean())
+        raise_ratio = (
+            EVENT_SPARSE_RAISE_RATIO if name in EVENT_SPARSE_FACTORS else NAN_FILL_RAISE_RATIO
+        )
+        if nan_share > raise_ratio:
+            raise ValueError(
+                f"winsorize_zscore: {name} is NaN for {nan_share:.1%} of rows "
+                "after winsorizing, before fillna. The factor (or its industry "
+                "group) is effectively empty; fix the factor instead of letting "
+                f"fillna(0.0) turn it into a constant. Scope: "
+                f"{'live dates' if live_mode else 'all rows'}, {len(work):,} rows."
+            )
+        if nan_share > NAN_FILL_ALERT_RATIO:
+            print(
+                f"    [WARNING] {name}: {nan_share:.1%} NaN before fillna "
+                f"(scope={'live' if live_mode else 'full'})",
+                flush=True,
+            )
         z = z.fillna(0.0)
 
         if live_mode:
-            df.loc[live_mask, raw_col] = work.loc[live_mask, raw_col]  # winsorized raw
-            df.loc[live_mask, w_col] = work.loc[live_mask, "_w"]
-            df.loc[live_mask, name] = z.loc[live_mask]
+            df.loc[live_mask, raw_col] = work[raw_col].to_numpy()
+            df.loc[live_mask, w_col] = work["_w"].to_numpy()
+            df.loc[live_mask, name] = z.to_numpy()
         else:
             df[w_col] = work["_w"]
             df[name] = z
@@ -2258,6 +2700,21 @@ def run_factor_panel_checks(
         "target_missing_rate": {},
     }
 
+    if (
+        "list_date" in panel.columns
+        and panel["list_date"].notna().any()
+    ):
+        bad = pd.to_datetime(panel[config.date_col]) < pd.to_datetime(
+            panel["list_date"],
+        )
+        audit["pre_listing_rows"] = int(bad.sum())
+        if audit["pre_listing_rows"]:
+            raise ValueError(
+                f"factor_panel contains {audit['pre_listing_rows']:,} rows with "
+                "time < list_date. Rebuild the base/factor panels with the "
+                "pre-listing filter."
+            )
+
     print("\n========== Factor Panel Checks ==========")
     print(f"Rows: {len(panel):,}")
     print(f"Stocks: {panel[config.stock_col].nunique():,}")
@@ -2269,12 +2726,22 @@ def run_factor_panel_checks(
             print(f"  {name:16s} MISSING")
             continue
 
-        missing = float(panel[name].isna().mean())
+        raw_col = f"{name}_raw"
+        if raw_col in panel.columns:
+            missing = float(panel[raw_col].isna().mean())
+            missing_basis = "raw"
+        else:
+            missing = float(panel[name].isna().mean())
+            missing_basis = "normalized"
         extreme = float((panel[name].abs() > 5).mean())
         audit["factor_missing_rate"][name] = missing
+        audit["factor_missing_rate_basis"] = missing_basis
         audit["factor_extreme_abs_gt_5_rate"][name] = extreme
 
-        print(f"  {name:16s} missing={missing:.4f} extreme(|z|>5)={extreme:.4f}")
+        print(
+            f"  {name:16s} missing={missing:.4f} ({missing_basis}) "
+            f"extreme(|z|>5)={extreme:.4f}"
+        )
 
     for target in config.target_names:
         if target in panel.columns:
@@ -3191,6 +3658,7 @@ def compute_v2_factor_batch(
                 financial_quarterly=financial_quarterly,
                 config=config,
                 factor_names=NEW45_FACTORS[32:45],
+                shared_cache=shared_cache,
             )
         fin_raw = shared_cache[cache_key]
         keep = [date_col, stock_col] + [f"{fid}_raw" for fid in sorted(fin_needs) if f"{fid}_raw" in fin_raw.columns]
@@ -3215,3 +3683,4 @@ def compute_batch(
 ) -> pd.DataFrame:
     """Backward-compatible wrapper for V2 factor computation."""
     return compute_v2_factor_batch(df, financial_quarterly, factor_names, config, shared_cache)
+

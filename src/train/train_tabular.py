@@ -2,14 +2,18 @@
 Training utilities for tabular tree-based models.
 """
 
+
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
 
+
+
 from src.data.dataset_builder import BuiltDataset
 
+from src.config.paths import OUTPUT
 def _rmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     """Calculate root mean squared error."""
     y_true = np.asarray(y_true).reshape(-1)
@@ -83,7 +87,8 @@ def train_tabular_model(
     model: Any,
     train_data: BuiltDataset,
     valid_data: BuiltDataset,
-    output_dir: str | Path
+    output_dir: str | Path,
+    sample_weight: Optional[np.ndarray] = None,
 ) -> dict[str, float | int | str]:
     """
     Train a tabular model on BuiltDataset splits.
@@ -120,11 +125,15 @@ def train_tabular_model(
             f"Model of type {type(model).__name__} does not have a predict method."
         )
     
+    fit_kwargs = {}
+    if sample_weight is not None:
+        fit_kwargs["sample_weight"] = sample_weight
     model.fit(
         train_data.X,
         train_data.y,
         valid_data.X,
-        valid_data.y
+        valid_data.y,
+        **fit_kwargs,
     )
 
     train_pred = model.predict(train_data.X)
@@ -211,7 +220,7 @@ if __name__ == "__main__":
         model=model,
         train_data=train_data,
         valid_data=valid_data,
-        output_dir="dataset/output/smoke_test",
+        output_dir=str(OUTPUT / "smoke_test"),
     )
 
     print(result)

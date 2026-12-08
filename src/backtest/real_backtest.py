@@ -39,16 +39,23 @@ is_st / st / risk_warning
 
 from __future__ import annotations
 
+
 from dataclasses import dataclass
 from typing import Any
+
+import os
 
 import numpy as np
 import pandas as pd
 
+
+
 from src.backtest.metrics import summarize_backtest
 
 
+from src.config.paths import EVIDENCE, LEGACY_UNIFIED_DAILY
 @dataclass
+
 class RealBacktestConfig:
     # Account / execution
     capital: float = 200_000.0
@@ -56,6 +63,16 @@ class RealBacktestConfig:
     commission_rate: float = 0.0003       # buy and sell commission: 万3
     stamp_tax_rate: float = 0.0005        # sell-side stamp tax: 万5, so sell total ~= 万8
     min_commission: float = 0.0           # set to 5.0 if you want brokerage minimum fee
+
+    # Board-aware lot rules (A-share lot regime). code-prefix -> (min_shares,
+    # increment_shares). increment 0 = buy exactly min_shares; 1 = 1-share
+    # steps above min (STAR 688). Empty dict keeps the legacy single
+    # lot_size behavior for every security.
+    board_lot_rules: dict[str, tuple[int, int]] | None = None
+    # Skip a NEW entry when min_shares * close exceeds this fraction of
+    # pre-trade deployable equity, and backfill with the next-ranked name.
+    max_position_ratio: float = 0.10
+    skip_overweight: bool = False
 
     # Bin execution: rank_pct bins are [0.94,0.96), [0.96,0.985), [0.985,1.0]
     # bin_lots maps bin1/bin2/bin3. Default skips buffer, buys strong 1 lot, elite 2 lots.
@@ -98,6 +115,7 @@ class RealBacktestConfig:
     regime_defense_score: float | None = None  # Bear + score < this triggers defence
     regime_danger_ratio: float = 0.80           # cash_ratio when defence is active
     regime_recovery_steps: int = 3              # days to linearly recover to normal
+    cash_ratio_schedule: dict[str, float] | None = None  # {YYYY-MM-DD: budget}, overrides cash_ratio
 
     # Position sizing mode
     # Production logic: deploy 80% of pre-trade total assets across Top50,
@@ -115,6 +133,14 @@ class RealBacktestConfig:
             raise ValueError(f"capital must be positive, got {self.capital}")
         if self.lot_size <= 0:
             raise ValueError(f"lot_size must be positive, got {self.lot_size}")
+        if self.board_lot_rules:
+            for prefix, (min_shares, increment) in self.board_lot_rules.items():
+                if min_shares <= 0 or increment < 0:
+                    raise ValueError(
+                        f"board_lot_rules[{prefix!r}] must be "
+                        f"(min_shares>0, increment>=0), got "
+                        f"({min_shares}, {increment})"
+                    )
         if self.commission_rate < 0 or self.stamp_tax_rate < 0 or self.min_commission < 0:
             raise ValueError("transaction cost rates and min_commission must be non-negative")
         if len(self.bin_lots) != 3:
@@ -256,6 +282,24 @@ def _is_close_limit_down(row: dict[str, Any], stock_id: str, available_cols: set
     return float(close_px) <= limit_price + 1e-3
 
 
+def _add_blocked_by_price(
+    row: dict[str, Any],
+    stock_id: str,
+    config: "RealBacktestConfig",
+    price_cols: set[str],
+) -> bool:
+    """A price print at which you cannot ADD to a position (suspension / limit-up close).
+
+    Held names may keep holding and may be sold, but any *increase* of shares must
+    pass the same executability checks as a brand new buy.
+    """
+    if config.skip_suspended and _row_is_suspended(row, price_cols):
+        return True
+    if config.block_limit_up_buy and _is_close_limit_up(row, stock_id, price_cols):
+        return True
+    return False
+
+
 def _assign_bin(rank_pct: float, edges: tuple[float, float, float]) -> int:
     """Map rank percentile to bin: 0=background, 1=buffer, 2=strong, 3=elite."""
     if not np.isfinite(rank_pct):
@@ -272,27 +316,74 @@ def _commission(amount: float, config: RealBacktestConfig) -> float:
     return max(amount * config.commission_rate, config.min_commission)
 
 
-def _lambda_adjusted_lots(delta_lots: int, lambda_weight: float) -> int:
-    """Apply partial rebalancing while preserving the sign and whole-lot execution."""
-    if delta_lots == 0 or lambda_weight >= 1.0:
-        return delta_lots
-    adjusted = int(np.floor(abs(delta_lots) * lambda_weight + 0.5))
+def _board_lot_rule(
+    config: RealBacktestConfig,
+    stock_id: str,
+) -> tuple[int, int]:
+    """Resolve (min_shares, increment_shares) for a security."""
+    code = str(stock_id).strip().zfill(6)
+    for prefix, rule in (config.board_lot_rules or {}).items():
+        if code.startswith(prefix):
+            return rule
+    return config.lot_size, config.lot_size
+
+
+def _size_shares(
+    budget: float,
+    fill_price: float,
+    min_shares: int,
+    increment: int,
+) -> int:
+    """Number of shares bought for a per-stock budget under a board lot rule."""
+    if budget <= 0 or fill_price <= 0:
+        return 0
+    if increment <= 0:            # exact minimum only
+        return min_shares
+    if increment == 1:            # share-level fine-tuning (STAR > 200)
+        return max(min_shares, int(budget // fill_price))
+    return max(1, round(budget / (fill_price * increment))) * increment
+
+
+def _to_lots(shares: int, lot_size: int) -> int | float:
+    """Whole-lot bookkeeping when shares are a multiple, else float."""
+    lots = shares / lot_size
+    return int(lots) if float(lots).is_integer() else lots
+
+
+def _lambda_adjusted_shares(
+    delta_shares: int,
+    lambda_weight: float,
+    min_shares: int,
+    increment: int,
+    lot_size: int,
+) -> int:
+    """Apply partial rebalancing while preserving sign and board lot grid."""
+    if delta_shares == 0 or lambda_weight >= 1.0:
+        return delta_shares
+    if increment == lot_size:
+        # Legacy lot-based rounding (half-up in lots).
+        delta_lots = int(np.round(delta_shares / lot_size))
+        adjusted = int(np.floor(abs(delta_lots) * lambda_weight + 0.5))
+        if adjusted == 0:
+            return 0
+        return adjusted if delta_lots > 0 else -adjusted
+    adjusted = int(np.floor(abs(delta_shares) * lambda_weight + 0.5))
     if adjusted == 0:
         return 0
-    return adjusted if delta_lots > 0 else -adjusted
+    return adjusted if delta_shares > 0 else -adjusted
 
 
-def _lots_within_turnover(
-    desired_lots: int,
-    gross_per_lot: float,
+def _shares_within_turnover(
+    desired_shares: int,
+    price: float,
     remaining_gross: float,
 ) -> int:
-    """Clip a whole-lot adjustment to the remaining gross turnover budget."""
-    if desired_lots <= 0 or gross_per_lot <= 0 or remaining_gross <= 0:
+    """Clip a share adjustment to the remaining gross turnover budget."""
+    if desired_shares <= 0 or price <= 0 or remaining_gross <= 0:
         return 0
     if np.isinf(remaining_gross):
-        return desired_lots
-    return min(desired_lots, int(np.floor((remaining_gross + 1e-9) / gross_per_lot)))
+        return desired_shares
+    return min(desired_shares, int(np.floor((remaining_gross + 1e-9) / price)))
 
 
 def _clean_price_frame(
@@ -401,20 +492,24 @@ def _allocate_by_budget(
         slip_bps = config.buy_slippage_bps.get(bi, 0)
         slip_rate = slip_bps / 10000.0
         fill_price = float(row["close"]) * (1.0 + slip_rate)
-        price_per_lot = fill_price * lot_size
-        if price_per_lot <= 0:
+        if fill_price <= 0:
             continue
-        raw_lots = per_stock / price_per_lot
-        n_lots = max(1, int(round(raw_lots)))
-        entry_gross = n_lots * price_per_lot
+        min_shares, increment = _board_lot_rule(config, str(row["stock_id"]))
+        if (config.skip_overweight
+                and min_shares * fill_price > config.max_position_ratio * available_cash):
+            continue
+        shares = _size_shares(per_stock, fill_price, min_shares, increment)
+        if shares <= 0:
+            continue
+        entry_gross = shares * fill_price
         stock_plans.append({
             "stock_id": str(row["stock_id"]),
             "close": fill_price,
             "score": float(row["score"]),
             "rank_pct": float(row["rank_pct"]),
             "bin": bi,
-            "n_lots": n_lots,
-            "shares": n_lots * lot_size,
+            "n_lots": _to_lots(shares, lot_size),
+            "shares": shares,
             "entry_gross": entry_gross,
             "buy_fee": _commission(entry_gross, config),
         })
@@ -451,9 +546,9 @@ def _build_buy_targets(
       3. Remaining slots filled from today's Top entry (excluding survivors).
       4. All target stocks are assigned equal-target budget weights.
 
-    Returns (buy_targets, n_filtered).  buy_targets maps stock_id → {lots,
-    shares, open, score, rank_pct, bin, entry_gross, buy_fee, signal_date,
-    target_exit_date}.
+    Returns (buy_targets, n_filtered, n_lot_skipped, n_backfilled).
+    buy_targets maps stock_id → {lots, shares, open, score, rank_pct, bin,
+    entry_gross, buy_fee, signal_date, target_exit_date}.
     """
     pre_sell_mv = 0.0
     for pos in positions:
@@ -466,6 +561,8 @@ def _build_buy_targets(
 
     buy_targets: dict[str, dict[str, Any]] = {}
     n_filtered = 0
+    n_lot_skipped = 0
+    n_backfilled = 0
     held_ids = {str(pos["stock_id"]) for pos in positions}
 
     for signal_date, target_exit_date, day_pred in entry_signals.get(current_date, []):
@@ -574,6 +671,74 @@ def _build_buy_targets(
         )
         stocks_df = stocks_df.sort_values("score", ascending=False)
 
+        # ── Board lot skip + backfill (STAR 688 min-200 / 10% cap) ──
+        if config.skip_overweight and not stocks_df.empty:
+            excluded = set(target_ids) | held_set
+
+            def _overweight_min_notional(sid: str) -> float | None:
+                min_shares, _ = _board_lot_rule(config, sid)
+                row = today_px.get(sid)
+                if min_shares <= 0 or row is None:
+                    return None
+                close_px = row.get("close")
+                if not _is_finite_positive(close_px):
+                    return None
+                return min_shares * float(close_px)
+
+            overweight = {
+                str(sid) for sid in stocks_df["stock_id"]
+                if not is_held.get(str(sid), False)
+                and (mn := _overweight_min_notional(str(sid))) is not None
+                and mn > config.max_position_ratio * deployable
+            }
+            if overweight:
+                stocks_df = stocks_df[
+                    ~stocks_df["stock_id"].isin(overweight)
+                ].copy()
+                n_lot_skipped += len(overweight)
+                for _, pred_row in ranked.iterrows():
+                    if len(stocks_df) >= max_tg:
+                        break
+                    sid = str(pred_row[stock_col])
+                    if sid in excluded or sid in overweight:
+                        continue
+                    if (config.tier1_only
+                            and _assign_bin(float(pred_row["rank_pct"]),
+                                            config.bin_edges) != 3):
+                        continue
+                    row = today_px.get(sid)
+                    if row is None:
+                        continue
+                    close_px = row.get("close")
+                    pre_close = row.get("pre_close")
+                    if not _is_finite_positive(close_px) or not _is_finite_positive(pre_close):
+                        continue
+                    if config.skip_suspended and _row_is_suspended(dict(row), price_cols):
+                        continue
+                    if config.block_limit_up_buy and _is_close_limit_up(dict(row), sid, price_cols):
+                        continue
+                    mn = _overweight_min_notional(sid)
+                    if mn is not None and mn > config.max_position_ratio * deployable:
+                        continue
+                    pred_info = pred_lookup.get(sid)
+                    if pred_info is None:
+                        continue
+                    stocks_df = pd.concat([stocks_df, pd.DataFrame([{
+                        "stock_id": sid,
+                        "score": float(pred_info[config.pred_col]),
+                        "rank_pct": float(pred_info["rank_pct"]),
+                        "close": float(close_px),
+                        "pre_close": float(pre_close),
+                        "raw_price_row": dict(row),
+                        "_is_held": False,
+                    }])], ignore_index=True)
+                    excluded.add(sid)
+                    n_backfilled += 1
+                stocks_df["bin"] = stocks_df["rank_pct"].apply(
+                    lambda x: _assign_bin(float(x), config.bin_edges)
+                )
+                stocks_df = stocks_df.sort_values("score", ascending=False)
+
         # buy_blocked flag: only true for NEW entries that can't be purchased.
         # Held stocks that are limit-up stay in the target set; executor handles
         # delta (can't buy more, won't sell).
@@ -626,18 +791,20 @@ def _build_buy_targets(
                     continue
                 if sid in buy_targets:
                     continue
+                min_shares, increment = _board_lot_rule(config, sid)
                 slip_bps_fixed = config.buy_slippage_bps.get(bi, 0)
                 slip_rate_fixed = slip_bps_fixed / 10000.0
                 fill_fixed = float(stock["close"]) * (1.0 + slip_rate_fixed)
+                shares = n_lots * min_shares
                 buy_targets[sid] = {
-                    "lots": n_lots, "shares": n_lots * config.lot_size,
+                    "lots": _to_lots(shares, config.lot_size), "shares": shares,
                     "close": fill_fixed,
                     "score": float(stock["score"]),
                     "rank_pct": float(stock["rank_pct"]), "bin": bi,
                     "signal_date": signal_date, "target_exit_date": target_exit_date,
                 }
 
-    return buy_targets, n_filtered
+    return buy_targets, n_filtered, n_lot_skipped, n_backfilled
 
 
 def run_real_backtest(
@@ -650,6 +817,7 @@ def run_real_backtest(
     _price_lookup: dict | None = None,
     _price_cols: set[str] | None = None,
     industry_map: dict[str, str] | None = None,
+    dividends: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """
     Account-based real backtest: T signal → T close buy → T+1 close sell.
@@ -666,6 +834,12 @@ def run_real_backtest(
 
     # ── Regime defence ──
     regime_active: dict[pd.Timestamp, dict[str, float]] = {}
+    regime_missing_days = 0
+    schedule_by_date: dict[pd.Timestamp, float] = {}
+    if config.cash_ratio_schedule:
+        schedule_by_date = {
+            pd.Timestamp(k): float(v) for k, v in config.cash_ratio_schedule.items()
+        }
     if config.regime_csv_path and config.regime_defense_score is not None:
         reg = pd.read_csv(config.regime_csv_path, parse_dates=["date"])
         required_regime_cols = {"date", "bull", "regime_score"}
@@ -685,6 +859,11 @@ def run_real_backtest(
     defence_active = False
     recovery_left = 0
     cash_ratio_current = config.cash_ratio
+    # Budget precedence bookkeeping (see the per-day block below): the explicit
+    # schedule is a full target, the regime overlay is a fallback, and the two
+    # must never be composed by silent overwrite.
+    budget_conflict_days = 0
+    budget_source_counts: dict[str, int] = {"config": 0, "schedule": 0, "regime": 0, "regime_missing": 0}
 
     # Inherit regime state from before start_date so a defence triggered on
     # 7/17 is still active (or recovering) when the backtest begins on 7/20.
@@ -702,8 +881,11 @@ def run_real_backtest(
                 "Regime defence is enabled but no signal dates are available. "
                 "Pass a non-empty pred_df or an explicit start_date."
             )
-        warmup_dates = [d for d in warmup_dates if d <= warmup_cutoff]
-        if not warmup_dates:
+        # Strictly before the cutoff: the main loop applies the cutoff date
+        # itself once, so including it here double-advances recovery.
+        has_state_at_cutoff = warmup_cutoff in regime_active
+        warmup_dates = [d for d in warmup_dates if d < warmup_cutoff]
+        if not warmup_dates and not has_state_at_cutoff:
             raise ValueError(
                 "Regime defence is enabled but the regime CSV has no dates on or "
                 f"before {warmup_cutoff.date()}. Extend the regime history or "
@@ -805,9 +987,25 @@ def run_real_backtest(
     turnover_by_date: dict[pd.Timestamp, float] = {}
     cash_ratio_by_date: dict[pd.Timestamp, float] = {}
     turnover_deferred_by_date: dict[pd.Timestamp, int] = {}
+    lot_skipped_by_date: dict[pd.Timestamp, int] = {}
+    backfilled_by_date: dict[pd.Timestamp, int] = {}
 
     trade_log: list[dict[str, Any]] = []
     position_snapshots: list[dict[str, Any]] = []
+
+    div_by_ex: dict[pd.Timestamp, list[dict[str, Any]]] = {}
+    if dividends is not None and len(dividends) > 0:
+        _div = dividends.copy()
+        for _col in ("record_date", "ex_date", "pay_date"):
+            _div[_col] = pd.to_datetime(_div[_col], errors="coerce")
+        _div = _div.sort_values(["stock_id", "ex_date"]).drop_duplicates(
+            subset=["stock_id", "ex_date"], keep="last")
+        for _rec in _div.dropna(subset=["ex_date"]).to_dict("records"):
+            div_by_ex.setdefault(pd.Timestamp(_rec["ex_date"]), []).append(_rec)
+    div_receivable = 0.0
+    div_cash_total = 0.0
+    div_events = 0
+    pending_payouts: list[tuple[pd.Timestamp, float]] = []
 
     last_entry_date = max(entry_signals) if entry_signals else None
 
@@ -816,36 +1014,103 @@ def run_real_backtest(
         if last_entry_date is not None and current_date > last_entry_date and len(positions) == 0:
             break
 
-        # ── Regime defence per-day ──
-        if regime_active and config.regime_defense_score is not None:
+        # ── Budget composition per-day ──
+        # Precedence: explicit schedule (research) > regime overlay > config.cash_ratio.
+        # The schedule is a *full* budget target, so a regime row must not
+        # silently overwrite it; a same-day conflict is counted and the
+        # schedule wins.  Missing regime rows keep the previous state.
+        budget_source = "config"
+        if schedule_by_date and current_date in schedule_by_date:
+            cash_ratio_current = float(schedule_by_date[current_date])
+            budget_source = "schedule"
+            if (
+                regime_active
+                and config.regime_defense_score is not None
+                and current_date in regime_active
+            ):
+                budget_conflict_days += 1
+        if (
+            regime_active
+            and config.regime_defense_score is not None
+            and budget_source != "schedule"
+        ):
             reg = regime_active.get(current_date)
-            danger_today = (
-                reg is not None
-                and reg["bull"] == 0.0
-                and reg["score"] < config.regime_defense_score
-                and reg["falling"]
-            )
-            if danger_today:
-                if not defence_active:
-                    defence_active = True
-                recovery_left = 0
-                cash_ratio_current = config.regime_danger_ratio
+            if reg is None:
+                # Missing row is a data gap, not a risk all-clear: keep the
+                # previous budget/defence state and count it for the summary.
+                regime_missing_days += 1
+                budget_source = "regime_missing"
             else:
-                if defence_active:
-                    defence_active = False
-                    recovery_left = config.regime_recovery_steps
-                if recovery_left > 0:
-                    completed = config.regime_recovery_steps - recovery_left + 1
-                    t = completed / config.regime_recovery_steps
-                    cash_ratio_current = (
-                        config.regime_danger_ratio
-                        + t * (config.cash_ratio - config.regime_danger_ratio)
-                    )
-                    recovery_left -= 1
+                budget_source = "regime"
+                danger_today = (
+                    reg["bull"] == 0.0
+                    and reg["score"] < config.regime_defense_score
+                    and reg["falling"]
+                )
+                if danger_today:
+                    if not defence_active:
+                        defence_active = True
+                    recovery_left = 0
+                    cash_ratio_current = config.regime_danger_ratio
                 else:
-                    cash_ratio_current = config.cash_ratio
+                    if defence_active:
+                        defence_active = False
+                        recovery_left = config.regime_recovery_steps
+                    if recovery_left > 0:
+                        completed = config.regime_recovery_steps - recovery_left + 1
+                        t = completed / config.regime_recovery_steps
+                        cash_ratio_current = (
+                            config.regime_danger_ratio
+                            + t * (config.cash_ratio - config.regime_danger_ratio)
+                        )
+                        recovery_left -= 1
+                    else:
+                        cash_ratio_current = config.cash_ratio
+
+        budget_source_counts[budget_source] = budget_source_counts.get(budget_source, 0) + 1
 
         today_px = price_lookup.get(current_date, {})
+
+        # Dividends: cash-div accrues on the ex-date (kept as receivable so the
+        # ex-price gap does not look like a loss) and becomes usable on pay-date.
+        if pending_payouts:
+            _still: list[tuple[pd.Timestamp, float]] = []
+            for _pay, _amt in pending_payouts:
+                if _pay is not None and _pay <= current_date:
+                    cash += _amt
+                    div_cash_total += _amt
+                    div_receivable -= _amt
+                else:
+                    _still.append((_pay, _amt))
+            pending_payouts = _still
+        for _ev in div_by_ex.get(current_date, []):
+            _code = str(_ev.get("stock_id", ""))
+            _record = _ev.get("record_date")
+            for _pos in positions:
+                if _pos["stock_id"] != _code:
+                    continue
+                if _record is not None and not pd.isna(_record) and pd.Timestamp(_pos["entry_date"]) > pd.Timestamp(_record):
+                    continue
+                _units = float(_pos["shares"])
+                _cash_div = float(_ev.get("cash_div_tax") or 0.0) * _units
+                if _cash_div > 0:
+                    if os.environ.get("JULONG_DIV_DEBUG") == "1":
+                        print(f"[DIV] {current_date.date()} {_code} units={_units:.0f} "
+                              f"per={float(_ev.get('cash_div_tax') or 0.0):.4f} cash={_cash_div:.2f} "
+                              f"pay={_ev.get('pay_date')}")
+                    div_receivable += _cash_div
+                    div_events += 1
+                    _pay = _ev.get("pay_date")
+                    if _pay is not None and not pd.isna(_pay):
+                        pending_payouts.append((pd.Timestamp(_pay), _cash_div))
+                    else:
+                        cash += _cash_div
+                        div_cash_total += _cash_div
+                        div_receivable -= _cash_div
+                _stk = float(_ev.get("stk_div") or 0.0)
+                if _stk > 0:
+                    _pos["shares"] = int(round(_units * (1.0 + _stk)))
+
         pre_trade_mv = 0.0
         for pos in positions:
             row = today_px.get(pos["stock_id"])
@@ -868,12 +1133,14 @@ def run_real_backtest(
         n_filtered = 0
         n_blocked_sells = 0
         n_turnover_deferred = 0
+        lot_skipped_today = 0
+        backfilled_today = 0
         capital_used_today = 0.0
 
         # ------------------------------------------------------------------
         # 1) Build today's buy targets.
         # ------------------------------------------------------------------
-        buy_targets, n_filtered_today = _build_buy_targets(
+        buy_targets, n_filtered_today, lot_skipped_today, backfilled_today = _build_buy_targets(
             current_date, entry_signals, today_px, positions, cash,
             config, stock_col, price_cols, cash_ratio_override=cash_ratio_current,
             industry_map=industry_map,
@@ -893,7 +1160,7 @@ def run_real_backtest(
             target_ = buy_targets.get(sid_)
             if target_ is None:
                 return (0, float(pos.get("score", -np.inf)))
-            delta_ = target_["lots"] - pos["lots"]
+            delta_ = target_["shares"] - pos["shares"]
             if delta_ < 0:
                 return (1, float(target_["score"]))
             if delta_ > 0:
@@ -917,35 +1184,50 @@ def run_real_backtest(
             target = buy_targets.get(sid)
             if target is not None:
                 # ── Smart hold: stock still in buy list, only trade delta ──
-                delta_lots = _lambda_adjusted_lots(
-                    target["lots"] - pos["lots"],
-                    config.lambda_weight,
+                min_shares, increment = _board_lot_rule(config, sid)
+                delta_shares = _lambda_adjusted_shares(
+                    int(target["shares"]) - int(pos["shares"]),
+                    config.lambda_weight, min_shares, increment,
+                    config.lot_size,
                 )
                 raw_px = float(row["close"]) if row is not None and _is_finite_positive(row.get("close")) else pos.get("last_price", pos["entry_open"])
 
-                if delta_lots > 0:
+                if delta_shares > 0 and row is not None:
+                    # A held name may stay in the target list, but its *delta*
+                    # still needs the same executability checks as a new buy:
+                    # you cannot add at a limit-up print or while suspended.
+                    if _add_blocked_by_price(dict(row), sid, config, price_cols):
+                        delta_shares = 0
+
+                if delta_shares > 0:
                     # Need more: buy delta lots (buy slip applied)
                     buy_slip = config.buy_slippage_bps.get(target.get("bin", 2), 10) / 10000.0
                     px = raw_px * (1.0 + buy_slip)
                     # Need more: buy delta lots at buy commission (万3)
                     remaining_turnover = turnover_limit - gross_buy_today - gross_sell_today
-                    delta_lots = _lots_within_turnover(
-                        delta_lots,
-                        px * config.lot_size,
+                    delta_shares = _shares_within_turnover(
+                        delta_shares, px,
                         remaining_turnover,
                     )
-                    if delta_lots == 0:
+                    if delta_shares == 0:
                         n_turnover_deferred += 1
-                    delta_shares = delta_lots * config.lot_size
-                    delta_gross = delta_shares * px
-                    delta_fee = _commission(delta_gross, config)
-                    if delta_lots > 0 and delta_gross + delta_fee <= cash + 1e-9:
+                    elif delta_shares < min_shares:
+                        # Min-order rule (STAR 688): cannot top up below min.
+                        delta_shares = 0
+                    else:
+                        delta_gross = delta_shares * px
+                        delta_fee = _commission(delta_gross, config)
+                    if delta_shares > 0 and delta_gross + delta_fee <= cash + 1e-9:
                         cash -= (delta_gross + delta_fee)
+                        old_shares = pos["shares"]
                         pos["shares"] += delta_shares
-                        pos["lots"] += delta_lots
+                        pos["lots"] = _to_lots(pos["shares"], config.lot_size)
                         pos["entry_gross"] += delta_gross
                         pos["buy_fee"] += delta_fee
-                        pos["entry_open"] = (pos["entry_open"] * (pos["lots"] - delta_lots) + px * delta_lots) / pos["lots"] if pos["lots"] > 0 else px
+                        pos["entry_open"] = (
+                            (pos["entry_open"] * old_shares + px * delta_shares)
+                            / pos["shares"] if pos["shares"] > 0 else px
+                        )
                         pos["last_buy_date"] = current_date
                         n_buys += 1
                         capital_used_today += delta_gross
@@ -953,7 +1235,8 @@ def run_real_backtest(
                         trade_log.append({
                             "date": current_date, "action": "BUY",
                             "position_id": pos["position_id"], "stock_id": sid,
-                            "shares": delta_shares, "lots": delta_lots,
+                            "shares": delta_shares,
+                            "lots": _to_lots(delta_shares, config.lot_size),
                             "price": px, "gross": delta_gross, "fee": delta_fee,
                             "cash_after": cash,
                             "signal_date": pos["signal_date"], "entry_date": current_date,
@@ -961,7 +1244,7 @@ def run_real_backtest(
                             "bin": pos["bin"], "rank_pct": pos["rank_pct"],
                             "score": pos["score"],
                         })
-                elif delta_lots < 0:
+                elif delta_shares < 0:
                     # Need fewer: sell excess (sell slip applied)
                     can_reduce = row is not None and _is_finite_positive(row.get("close"))
                     if can_reduce and config.skip_suspended and _row_is_suspended(row, price_cols):
@@ -976,18 +1259,21 @@ def run_real_backtest(
                         sell_slip = config.sell_slippage_bps / 10000.0
                         px = raw_px * (1.0 - sell_slip)
                         remaining_turnover = turnover_limit - gross_buy_today - gross_sell_today
-                        excess_lots = _lots_within_turnover(
-                            -delta_lots,
-                            px * config.lot_size,
+                        excess_shares = _shares_within_turnover(
+                            -delta_shares, px,
                             remaining_turnover,
                         )
-                        if excess_lots == 0:
+                        if excess_shares == 0:
                             n_turnover_deferred += 1
                             can_reduce = False
                             still_holding.append(pos)
                             del buy_targets[sid]
                             continue
-                        excess_shares = excess_lots * config.lot_size
+                        if excess_shares < min_shares:
+                            # Min-order rule (STAR 688): cannot trim below min.
+                            still_holding.append(pos)
+                            del buy_targets[sid]
+                            continue
                         gross_sell = excess_shares * px
                         sell_fee = _commission(gross_sell, config) + gross_sell * config.stamp_tax_rate
                         old_shares = pos["shares"]
@@ -996,7 +1282,7 @@ def run_real_backtest(
                         allocated_buy_fee = pos["buy_fee"] * fraction
                         cash += gross_sell - sell_fee
                         pos["shares"] -= excess_shares
-                        pos["lots"] -= excess_lots
+                        pos["lots"] = _to_lots(pos["shares"], config.lot_size)
                         pos["entry_gross"] -= allocated_entry
                         pos["buy_fee"] -= allocated_buy_fee
                         n_sells += 1
@@ -1004,7 +1290,8 @@ def run_real_backtest(
                         trade_log.append({
                             "date": current_date, "action": "SELL",
                             "position_id": pos["position_id"], "stock_id": sid,
-                            "shares": excess_shares, "lots": excess_lots,
+                            "shares": excess_shares,
+                            "lots": _to_lots(excess_shares, config.lot_size),
                             "price": px, "gross": gross_sell, "fee": sell_fee,
                             "cash_after": cash,
                             "signal_date": pos["signal_date"], "entry_date": pos["entry_date"],
@@ -1023,7 +1310,7 @@ def run_real_backtest(
                 pos["score"] = target["score"]
                 pos["rank_pct"] = target["rank_pct"]
                 pos["bin"] = target["bin"]
-                if delta_lots >= 0 or can_reduce:
+                if delta_shares >= 0 or can_reduce:
                     pos["delayed_exit_days"] = 0
                 still_holding.append(pos)
                 del buy_targets[sid]
@@ -1091,15 +1378,18 @@ def run_real_backtest(
             entry_close = target["close"]
             entry_gross = target.get("entry_gross", target["shares"] * entry_close)
             remaining_turnover = turnover_limit - gross_buy_today - gross_sell_today
-            actual_lots = _lots_within_turnover(
-                int(target["lots"]),
-                float(entry_close) * config.lot_size,
+            min_shares, _ = _board_lot_rule(config, sid)
+            actual_shares = _shares_within_turnover(
+                int(target["shares"]), float(entry_close),
                 remaining_turnover,
             )
-            if actual_lots == 0:
+            if actual_shares == 0:
                 n_turnover_deferred += 1
                 continue
-            entry_gross = actual_lots * config.lot_size * float(entry_close)
+            if actual_shares < min_shares:
+                # Min-order rule (STAR 688): cannot open a position below min.
+                continue
+            entry_gross = actual_shares * float(entry_close)
             buy_fee = _commission(entry_gross, config)
             cash_needed = entry_gross + buy_fee
             if cash_needed > cash + 1e-9:
@@ -1109,8 +1399,8 @@ def run_real_backtest(
             position = {
                 "position_id": next_position_id,
                 "stock_id": sid,
-                "shares": actual_lots * config.lot_size,
-                "lots": actual_lots,
+                "shares": actual_shares,
+                "lots": _to_lots(actual_shares, config.lot_size),
                 "entry_open": target["close"],
                 "entry_gross": entry_gross,
                 "buy_fee": buy_fee,
@@ -1135,7 +1425,8 @@ def run_real_backtest(
             trade_log.append({
                 "date": current_date, "action": "BUY",
                 "position_id": next_position_id, "stock_id": sid,
-                "shares": actual_lots * config.lot_size, "lots": actual_lots,
+                "shares": actual_shares,
+                "lots": _to_lots(actual_shares, config.lot_size),
                 "price": entry_close, "gross": entry_gross, "fee": buy_fee,
                 "cash_after": cash,
                 "signal_date": target["signal_date"], "entry_date": current_date,
@@ -1181,7 +1472,7 @@ def run_real_backtest(
                 "delayed_exit_days": pos.get("delayed_exit_days", 0),
             })
 
-        equity = cash + market_value
+        equity = cash + market_value + div_receivable
         equity_by_date[current_date] = equity
         cash_by_date[current_date] = cash
         mv_by_date[current_date] = market_value
@@ -1197,6 +1488,8 @@ def run_real_backtest(
         )
         cash_ratio_by_date[current_date] = cash_ratio_current
         turnover_deferred_by_date[current_date] = n_turnover_deferred
+        lot_skipped_by_date[current_date] = lot_skipped_today
+        backfilled_by_date[current_date] = backfilled_today
 
     if not equity_by_date:
         raise ValueError("No valid backtest periods generated")
@@ -1236,6 +1529,9 @@ def run_real_backtest(
     summary["final_equity"] = float(daily_equity.iloc[-1])
     summary["total_pnl"] = float(daily_equity.iloc[-1] - config.capital)
     summary["capital"] = float(config.capital)
+    summary["dividend_cash_total"] = float(div_cash_total)
+    summary["dividend_receivable_end"] = float(div_receivable)
+    summary["dividend_events"] = int(div_events)
     summary["mean_n_positions"] = float(daily_n_positions.mean())
     summary["max_n_positions"] = int(daily_n_positions.max())
     summary["mean_n_buys"] = float(daily_n_buys.mean())
@@ -1254,7 +1550,20 @@ def run_real_backtest(
     summary["max_turnover"] = float(daily_turnover.max())
     summary["mean_turnover_deferred"] = float(daily_turnover_deferred.mean())
     summary["total_turnover_deferred"] = int(daily_turnover_deferred.sum())
+    summary["mean_lot_skipped"] = (
+        float(np.mean(list(lot_skipped_by_date.values())))
+        if lot_skipped_by_date else 0.0
+    )
+    summary["total_lot_skipped"] = int(sum(lot_skipped_by_date.values()))
+    summary["mean_backfilled"] = (
+        float(np.mean(list(backfilled_by_date.values())))
+        if backfilled_by_date else 0.0
+    )
+    summary["total_backfilled"] = int(sum(backfilled_by_date.values()))
     summary["skipped_signal_dates"] = int(skipped_signal_dates)
+    summary["regime_missing_days"] = int(regime_missing_days)
+    summary["budget_conflict_days"] = int(budget_conflict_days)
+    summary["budget_source_counts"] = {k: int(v) for k, v in budget_source_counts.items()}
     summary["open_positions_at_end"] = int(len(positions))
 
     trade_log_df = pd.DataFrame(trade_log)
@@ -1305,7 +1614,7 @@ if __name__ == "__main__":
 
     from src.backtest.ensemble_utils import normalize_keys
 
-    pred_path = Path("reports/strategy_v1/evidence/bayes_scores_test.parquet")
+    pred_path = EVIDENCE / "bayes_scores_test.parquet"
     if not pred_path.exists():
         print("No bayes scores found — run full_eval first")
         sys.exit(0)
@@ -1317,7 +1626,7 @@ if __name__ == "__main__":
 
     # Minimal columns for close-close execution.
     price_cols = ["time", "stock_id", "close", "pre_close"]
-    panel_path = Path("dataset/processed/unified_daily_panel.parquet")
+    panel_path = LEGACY_UNIFIED_DAILY
     prices = pd.read_parquet(panel_path, columns=price_cols)
     prices = normalize_keys(prices)
     prices["time"] = pd.to_datetime(prices["time"])

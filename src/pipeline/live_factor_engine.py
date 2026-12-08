@@ -34,6 +34,88 @@ def _tail(frame: pd.DataFrame, date_col: str, count: int) -> pd.DataFrame:
     return frame[frame[date_col] >= dates[-count]]
 
 
+def _band_tail_legacy(
+    frame: pd.DataFrame,
+    date_col: str,
+    stock_col: str,
+    need_rows: int,
+) -> pd.DataFrame:
+    """Legacy oracle: per-stock start positions collapsed to a single global
+    ``start_idx.min()`` slice, so later stocks keep near-full history.
+
+    Kept as the parity reference for the per-stock fix (the slice bug made
+    short-history bands run on ~the full panel without changing results).
+    """
+    # Caller guarantees frame is already sorted by (stock_col, date_col).
+    counts = frame.groupby(stock_col, sort=False).size()
+    if counts.empty:
+        return frame
+    pos = counts.cumsum() - counts  # first row index of each stock
+    start_idx = pos + np.maximum(0, counts.to_numpy() - need_rows)
+    return frame.iloc[int(start_idx.min()):].reset_index(drop=True)
+
+
+def _band_tail(
+    frame: pd.DataFrame,
+    date_col: str,
+    stock_col: str,
+    need_rows: int,
+    output_dates: Sequence[pd.Timestamp] | None = None,
+) -> pd.DataFrame:
+    """Suspension-safe per-stock tail (2026-08-12 fix).
+
+    Every stock keeps rows from its earliest output date onward, plus up to
+    ``need_rows - 1`` observed rows before that date, so rolling windows at
+    the earliest output date are complete. Rows after the last output date are
+    kept too (they preserve state factors such as F048 limit streaks).
+
+    The legacy implementation only sliced from the minimum start position,
+    leaving nearly the full panel for all later stocks.
+    """
+    if frame.empty:
+        return frame
+    if output_dates is not None and len(output_dates):
+        earliest = pd.Timestamp(
+            sorted(pd.DatetimeIndex(output_dates).normalize())[0]
+        )
+        before = frame[frame[date_col] < earliest]
+        from_earliest = frame[frame[date_col] >= earliest]
+        tail_before = before.groupby(
+            stock_col, sort=False,
+        ).tail(max(0, need_rows - 1))
+        out = pd.concat([tail_before, from_earliest], ignore_index=True)
+        return out.sort_values([stock_col, date_col]).reset_index(drop=True)
+    return frame.groupby(stock_col, sort=False).tail(need_rows).reset_index(drop=True)
+
+
+def _assert_band_size(
+    band_base: pd.DataFrame,
+    date_col: str,
+    stock_col: str,
+    history_rows: int,
+    earliest: pd.Timestamp,
+) -> None:
+    """Fail fast if a band's per-stock rows exceed the designed upper bound."""
+    per_stock = band_base.groupby(stock_col).size()
+    from_early = band_base[
+        band_base[date_col] >= earliest
+    ].groupby(stock_col).size()
+    # A stock suspended on the earliest output date has no rows >= earliest;
+    # align on the full per-stock index with from_early=0 for those names
+    # (they only carry the pre-earliest history tail, which is bounded by
+    # history_rows - 1 in _band_tail).
+    upper = (
+        from_early.reindex(per_stock.index, fill_value=0)
+        + history_rows - 1
+    )
+    if (per_stock > upper).any():
+        worst = int((per_stock - upper).max())
+        raise AssertionError(
+            f"band tail failed: some stock has {worst} excess rows "
+            f"vs upper bound (from-earliest + history_rows - 1)"
+        )
+
+
 def compute_live_factor_rows(
     base_tail: pd.DataFrame,
     financial_quarterly: pd.DataFrame,
@@ -58,6 +140,12 @@ def compute_live_factor_rows(
 
     base = standardize_panel_keys(base_tail, config)
     financial = standardize_financial_keys(financial_quarterly, config)
+    if universe_stocks is not None:
+        universe = {str(value).strip().zfill(6) for value in universe_stocks}
+        base = base[base[config.stock_col].isin(universe)]
+    # Sort once; _band_tail slices rely on this order (no per-band re-sort).
+    base = base.sort_values(
+        [config.stock_col, config.date_col]).reset_index(drop=True)
     available = set(pd.DatetimeIndex(base[config.date_col].unique()).normalize())
     missing = [date for date in dates if date not in available]
     if missing:
@@ -77,7 +165,6 @@ def compute_live_factor_rows(
         "limit_status", "turnover_rate", "pb", "pe_ttm",
     ]
     result: pd.DataFrame | None = None
-    extra_dates = max(0, len(dates) - 1) + 2
     shared_cache: dict[str, object] = {}
     total_factors_done = 0
 
@@ -86,7 +173,28 @@ def compute_live_factor_rows(
         if not band_factors:
             continue
         t0 = time.perf_counter()
-        band_base = _tail(base, config.date_col, band + extra_dates)
+        history_rows = max(
+            LIVE_FACTOR_REGISTRY[f].daily_history for f in band_factors
+        )
+        band_base = _band_tail(
+            base, config.date_col, config.stock_col,
+            history_rows, output_dates=dates,
+        )
+        earliest = pd.Timestamp(
+            sorted(pd.DatetimeIndex(dates).normalize())[0]
+        )
+        _assert_band_size(
+            band_base, config.date_col, config.stock_col,
+            history_rows, earliest,
+        )
+        print(
+            f"  [band {band:3d}d] history={history_rows} output_dates="
+            f"{len(pd.Index(dates).unique())} rows={len(band_base):,} "
+            f"stocks={band_base[config.stock_col].nunique()} "
+            f"dates={band_base[config.date_col].min().date()}~"
+            f"{band_base[config.date_col].max().date()}",
+            flush=True,
+        )
         batches = list(iter_factor_batches(band_factors))
         total_factors_done += len(band_factors)
         for spec in batches:

@@ -127,30 +127,31 @@ def _compute_period_return(
 ) -> float:
     """
     Compute one-period portfolio return using selected weights and next returns.
+
+    Stocks absent from *next_returns* are treated as suspended on the return
+    date: they earn 0 (no quote, capital locked). Verified rare (~0.1% of
+    stock-days in the 2015-2026 panel). Rows that exist but carry NaN are a
+    data error and still raise.
     """
     if weights.empty:
         raise ValueError("weights must not be empty")
 
     missing_stocks = weights.index.difference(next_returns.index)
-
-    if len(missing_stocks) > 0:
+    present_stocks = weights.index.intersection(next_returns.index)
+    present_returns = next_returns.reindex(present_stocks).astype(float)
+    if present_returns.isna().any():
+        bad = list(present_returns[present_returns.isna()].index[:10])
         raise ValueError(
-            "Missing next-period returns for selected stocks. "
+            "NaN next-period returns for present stocks. "
             f"signal_date={signal_date}, return_date={return_date}, "
-            f"missing_stocks={list(missing_stocks[:10])}"
+            f"stocks={bad}"
         )
-
-    aligned_returns = next_returns.reindex(weights.index).astype(float)
-
-    if aligned_returns.isna().any():
-        raise ValueError(
-            f"Aligned returns contain NaN values for return_date={return_date}"
+    if len(missing_stocks) > 0:
+        print(
+            f"  [warn] T+1 suspension on {return_date.date()}: "
+            f"{len(missing_stocks)} stock(s) earn 0: {list(missing_stocks[:5])}"
         )
-
-    if not np.isfinite(aligned_returns.to_numpy()).all():
-        raise ValueError(
-            f"Aligned returns contain NaN or Inf values for return_date={return_date}"
-        )
+    aligned_returns = next_returns.reindex(weights.index).fillna(0.0).astype(float)
 
     return float((weights * aligned_returns).sum())
 
@@ -182,14 +183,16 @@ def _drift_weights(
     return_date: pd.Timestamp,
 ) -> pd.Series:
     """Mark target weights through the holding-period return."""
-    aligned = next_returns.reindex(target_weights.index).astype(float)
-    finite = np.isfinite(aligned.to_numpy())
-    if not finite.all():
-        stocks = list(aligned.index[~finite][:10])
+    present = target_weights.index.intersection(next_returns.index)
+    present_returns = next_returns.reindex(present).astype(float)
+    if present_returns.isna().any():
+        stocks = list(present_returns[present_returns.isna()].index[:10])
         raise ValueError(
-            "Missing/invalid next-period returns for selected stocks. "
+            "NaN next-period returns for present stocks. "
             f"signal_date={signal_date}, return_date={return_date}, stocks={stocks}"
         )
+    # Suspended stocks (absent) earn 0, matching _compute_period_return.
+    aligned = next_returns.reindex(target_weights.index).fillna(0.0).astype(float)
     marked = target_weights * (1.0 + aligned)
     value = float(marked.sum())
     if not np.isfinite(value) or value <= 0.0:

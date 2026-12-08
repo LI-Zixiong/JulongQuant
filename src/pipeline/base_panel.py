@@ -23,6 +23,7 @@ Design
 
 from __future__ import annotations
 
+
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,28 +33,33 @@ import numpy as np
 import pandas as pd
 
 
+
 # ---------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------
 
 
+from src.config.paths import CSMAR_DATA_DIR, INDUSTRY_MAP, LEGACY_DAILY_RAW, LEGACY_DISCLOSURE_DATES, LEGACY_FINANCIAL_DIR, PROCESSED
 @dataclass
+
 class BasePanelConfig:
     """Configuration for building the unified base panel."""
 
-    tushare_daily_path: str | Path = "dataset/input/tushare/daily_raw_panel.parquet"
-    csmar_data_dir: str | Path = "dataset/input/original_data"
-    tushare_financial_dir: str | Path = "dataset/input/tushare/financial"
-    disclosure_dates_path: str | Path = "dataset/input/tushare/disclosure_dates.parquet"
-    industry_path: str | Path | None = "dataset/input/Aindustry.xlsx"
+    tushare_daily_path: str | Path = str(LEGACY_DAILY_RAW)
+    csmar_data_dir: str | Path = str(CSMAR_DATA_DIR)
+    tushare_financial_dir: str | Path = str(LEGACY_FINANCIAL_DIR)
+    disclosure_dates_path: str | Path = str(LEGACY_DISCLOSURE_DATES)
+    industry_path: str | Path | None = str(INDUSTRY_MAP)
 
-    output_dir: str | Path = "dataset/processed"
+    output_dir: str | Path = str(PROCESSED)
     unified_panel_name: str = "unified_daily_panel.parquet"
     financial_panel_name: str = "financial_quarterly_panel.parquet"
     audit_name: str = "base_panel_audit.json"
 
     start_date: str = "2012-01-01"
-    end_date: str = "2026-05-29"
+    # Empty = use all rows available in the raw daily panel (no hard cap).
+    # The raw panel is the single source of truth for the end boundary.
+    end_date: str = ""
 
     date_col: str = "time"
     stock_col: str = "stock_id"
@@ -137,6 +143,9 @@ def build_base_panel(config: BasePanelConfig | None = None) -> dict[str, Any]:
 
     print("Step 5: Merging list date from CSMAR...")
     panel = _merge_list_date(panel, config)
+
+    print("Step 5.5: Filtering pre-listing rows (time >= list_date)...")
+    panel = _filter_pre_listing_rows(panel, config)
 
     print("Step 6: Running base panel checks...")
     audit = run_base_panel_checks(
@@ -315,10 +324,9 @@ def load_tushare_daily_panel(config: BasePanelConfig) -> pd.DataFrame:
     df = pd.read_parquet(path)
     df = _standardize_panel_keys(df, config)
 
-    mask = (
-        (df[config.date_col] >= pd.Timestamp(config.start_date))
-        & (df[config.date_col] <= pd.Timestamp(config.end_date))
-    )
+    mask = df[config.date_col] >= pd.Timestamp(config.start_date)
+    if config.end_date:
+        mask &= df[config.date_col] <= pd.Timestamp(config.end_date)
     df = df.loc[mask].copy()
 
     _validate_required_columns(df, config.required_daily_cols, "tushare_daily_panel")
@@ -566,8 +574,9 @@ def load_csmar_financial_quarterly(config: BasePanelConfig) -> pd.DataFrame:
     fin["financial_source"] = "csmar"
     fin["theoretical_available_date"] = shift_to_theoretical_available_date(fin["accper"])
 
-    # Only filter end date — keep history needed for TTM warm-up (4 prior quarters)
-    end_ts = pd.Timestamp(config.end_date)
+    # Only filter end date — keep history needed for TTM warm-up (4 prior quarters).
+    # Empty end_date = no upper cap (do NOT coerce "" to NaT, which filters all rows).
+    end_ts = pd.Timestamp(config.end_date) if config.end_date else pd.Timestamp.max
     fin = fin[fin["accper"] <= end_ts].copy()
 
     return fin
@@ -769,20 +778,29 @@ def _handle_accper_0101_duplicates(
 # ---------------------------------------------------------------------
 
 
-def forward_fill_financial_to_daily(
+def _forward_fill_financial_to_daily_legacy(
     daily: pd.DataFrame,
     financial: pd.DataFrame,
     config: BasePanelConfig,
 ) -> pd.DataFrame:
-    """
-    Forward-fill quarterly financials onto daily panel by available_date.
+    """Legacy oracle: per-stock loop with full financial-table scans.
 
-    For each stock and trading day, use the latest financial record whose
-    available_date <= time.
+    Kept byte-for-byte as the parity reference for the optimized
+    forward_fill_financial_to_daily. Same PIT semantics:
+    latest financial record with available_date <= time per stock.
     """
 
     daily = _standardize_panel_keys(daily, config)
     financial = _standardize_financial_keys(financial, config)
+
+    # Unified duplicate-key rule (2026-08-11): same (stock, available_date)
+    # records keep the LATEST accper, matching the quarterly paths and the
+    # optimized implementation.
+    financial = financial.sort_values(
+        [config.stock_col, "available_date", "accper"],
+    ).drop_duplicates(
+        [config.stock_col, "available_date"], keep="last",
+    ).reset_index(drop=True)
 
     audit_cols_drop_for_daily = {
         "disclosure_date",
@@ -836,6 +854,109 @@ def forward_fill_financial_to_daily(
     return panel
 
 
+def forward_fill_financial_to_daily(
+    daily: pd.DataFrame,
+    financial: pd.DataFrame,
+    config: BasePanelConfig,
+    use_legacy: bool = False,
+) -> pd.DataFrame:
+    """Forward-fill quarterly financials onto daily panel by available_date.
+
+    Same PIT semantics as the legacy oracle (per stock, latest financial
+    record with available_date <= time via searchsorted side="right" - 1),
+    but organized as: pre-group both frames once, per-stock searchsorted on
+    only its own financial rows, one global match index, then dtype-safe
+    bulk assignment. No per-stock sub-DataFrame copies or concat.
+
+    ``use_legacy=True`` switches to the byte-identical legacy implementation
+    (recoverable fallback path).
+    """
+    if use_legacy:
+        return _forward_fill_financial_to_daily_legacy(
+            daily, financial, config,
+        )
+
+    daily = _standardize_panel_keys(daily, config)
+    financial = _standardize_financial_keys(financial, config)
+
+    # Unified duplicate-key rule (2026-08-11): same (stock, available_date)
+    # records keep the LATEST accper (max report period), matching the
+    # quarterly paths (build_ttm_factor_raws / build_v2_financial_factor_raws
+    # sort by accper and drop_duplicates keep="last").
+    financial = financial.sort_values(
+        [config.stock_col, "available_date", "accper"],
+    ).drop_duplicates(
+        [config.stock_col, "available_date"], keep="last",
+    ).reset_index(drop=True)
+
+    audit_cols_drop_for_daily = {
+        "disclosure_date",
+        "theoretical_available_date",
+        "disclosure_source",
+        "is_accper_0101_duplicate",
+    }
+    fin_cols = [
+        col for col in financial.columns
+        if col not in {config.stock_col, "available_date"}
+        and col not in audit_cols_drop_for_daily
+    ]
+
+    daily = daily.sort_values(
+        [config.stock_col, config.date_col],
+    ).reset_index(drop=True)
+    # Deduplication above guarantees one financial row per (stock,
+    # available_date), so a plain right-side searchsorted is exact.
+    financial = financial.sort_values(
+        [config.stock_col, "available_date"], kind="stable",
+    ).reset_index(drop=True)
+
+    daily_out = daily.copy()
+    daily_dates = daily_out[config.date_col].to_numpy(dtype="datetime64[ns]")
+    fin_dates = financial["available_date"].to_numpy(dtype="datetime64[ns]")
+
+    daily_groups = daily_out.groupby(config.stock_col, sort=False).indices
+    fin_groups = financial.groupby(config.stock_col, sort=False).indices
+
+    matched = np.full(len(daily_out), -1, dtype=np.int64)
+    for stock_id, dpos in daily_groups.items():
+        fpos = fin_groups.get(stock_id)
+        if fpos is None:
+            continue
+        k = np.searchsorted(
+            fin_dates[fpos], daily_dates[dpos], side="right",
+        ) - 1
+        valid = k >= 0
+        matched[dpos[valid]] = fpos[k[valid]]
+
+    valid_match = matched >= 0
+    for col in fin_cols:
+        src = financial[col]
+        if pd.api.types.is_numeric_dtype(src):
+            values = np.full(len(daily_out), np.nan, dtype=np.float64)
+            values[valid_match] = src.to_numpy(
+                dtype=np.float64, na_value=np.nan,
+            )[matched[valid_match]]
+            daily_out[col] = values
+        else:
+            # Legacy behavior: datetime and object columns both land here and
+            # are emitted as object arrays (NaT -> nan via na_value).
+            # Assign via an explicit object-dtype Series: pandas 3.0 would
+            # otherwise re-infer an object ndarray of Timestamps to
+            # datetime64, breaking dtype parity with the legacy oracle.
+            values = np.full(len(daily_out), np.nan, dtype=object)
+            values[valid_match] = src.to_numpy(
+                dtype=object, na_value=np.nan,
+            )[matched[valid_match]]
+            daily_out[col] = pd.Series(
+                values, index=daily_out.index, dtype=object,
+            )
+
+    panel = daily_out.sort_values(
+        [config.stock_col, config.date_col],
+    ).reset_index(drop=True)
+    return panel
+
+
 def _merge_list_date(
     panel: pd.DataFrame,
     config: BasePanelConfig,
@@ -858,6 +979,23 @@ def _merge_list_date(
     )
     match = panel["list_date"].notna().mean()
     print(f"  list_date match rate: {match:.1%}")
+    return panel
+
+
+def _filter_pre_listing_rows(
+    panel: pd.DataFrame,
+    config: BasePanelConfig,
+) -> pd.DataFrame:
+    """Drop rows before a stock's listing date; keep rows with unknown dates."""
+    if "list_date" not in panel.columns or panel["list_date"].isna().all():
+        return panel
+    bad = pd.to_datetime(panel[config.date_col]) < pd.to_datetime(
+        panel["list_date"],
+    )
+    n_bad = int(bad.sum())
+    if n_bad:
+        panel = panel.loc[~bad].copy()
+        print(f"  Dropped {n_bad:,} pre-listing rows (time < list_date)")
     return panel
 
 
@@ -917,6 +1055,20 @@ def run_base_panel_checks(
         if col in panel.columns:
             daily_missing[col] = float(panel[col].isna().mean())
     audit["required_daily_missing_rate"] = daily_missing
+
+    if (
+        "list_date" in panel.columns
+        and panel["list_date"].notna().any()
+    ):
+        bad = pd.to_datetime(panel[config.date_col]) < pd.to_datetime(
+            panel["list_date"],
+        )
+        audit["pre_listing_rows"] = int(bad.sum())
+        if audit["pre_listing_rows"]:
+            raise ValueError(
+                f"base_panel contains {audit['pre_listing_rows']:,} rows with "
+                "time < list_date. Rebuild the panel with the pre-listing filter."
+            )
 
     if "pct_chg" in panel.columns and "ret_daily" in panel.columns:
         diff = (panel["ret_daily"] - panel["pct_chg"] / 100.0).abs()
@@ -1016,3 +1168,4 @@ def _validate_no_duplicate_keys(
 
 def _available_columns(df: pd.DataFrame, columns: Sequence[str]) -> list[str]:
     return [col for col in columns if col in df.columns]
+

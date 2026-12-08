@@ -104,8 +104,22 @@ class LightGBMReturnRegressor:
             n_jobs=config.n_jobs,
             objective=config.objective,
             metric=config.metric,
+            cat_smooth=config.cat_smooth,
+            cat_l2=config.cat_l2,
             verbosity=-1,
         )
+
+        fitted_params = self.model.get_params()
+        if fitted_params["cat_smooth"] != config.cat_smooth:
+            raise ValueError(
+                "cat_smooth was not applied to LGBMRegressor: "
+                f"expected {config.cat_smooth}, got {fitted_params['cat_smooth']}"
+            )
+        if fitted_params["cat_l2"] != config.cat_l2:
+            raise ValueError(
+                "cat_l2 was not applied to LGBMRegressor: "
+                f"expected {config.cat_l2}, got {fitted_params['cat_l2']}"
+            )
 
     @staticmethod
     def _to_numpy_X(X: Any) -> np.ndarray:
@@ -177,6 +191,7 @@ class LightGBMReturnRegressor:
         y_train: Any,
         X_valid: Optional[Any] = None,
         y_valid: Optional[Any] = None,
+        sample_weight: Optional[np.ndarray] = None,
     ) -> None:
         """
         Train the LightGBM model.
@@ -219,6 +234,7 @@ class LightGBMReturnRegressor:
                 eval_set=[(X_valid, y_valid)],
                 eval_metric=self.config.metric,
                 callbacks=callbacks,
+                sample_weight=sample_weight,
                 **fit_kwargs,
             )
         else:
@@ -230,6 +246,7 @@ class LightGBMReturnRegressor:
                 X_train,
                 y_train,
                 callbacks=callbacks,
+                sample_weight=sample_weight,
                 **fit_kwargs,
             )
 

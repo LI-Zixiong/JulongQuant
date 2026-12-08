@@ -12,8 +12,137 @@ Design rules:
 
 from __future__ import annotations
 
+
 from dataclasses import dataclass, field
 from typing import Any, Sequence
+
+
+
+from src.config.paths import CURRENT_PANEL_PATH, dynamic_ic_cache_dir, experiment_dir, experiment_report
+DYNAMIC_IC_GATE_FORMS = ("shrink_only", "symmetric", "selfnormalized")
+DYNAMIC_IC_IMPLEMENTED_GATE_FORMS = ("shrink_only",)
+DYNAMIC_IC_SIGNAL_ASOF = ("after_close", "before_close")
+
+
+@dataclass(frozen=True)
+class DynamicICConfig:
+    """Dynamic-IC factor gate (V3). ``enabled=False`` or ``None`` = no gate.
+
+    Gate form A ("shrink_only") is the only implemented form.  The
+    "symmetric" and "selfnormalized" names are recognised so a mis-specified
+    config fails with an actionable message instead of silently doing nothing,
+    but they are rejected until their builders exist.
+
+    The ``c_*`` fields describe gate form C.  They are carried here because the
+    cache key must cover them (design section 4.4), and every one of them is a
+    *proposal* from the stage-0 amplitude scan — none follows from V2.  They are
+    inert while ``gate_form == "shrink_only"``.
+    """
+
+    enabled: bool = False
+    panel_path: str = str(CURRENT_PANEL_PATH)
+    label: str = "1d_next_raw"
+    label_horizon: int = 1
+    signal_asof: str = "after_close"
+    window: int = 252
+    min_eff_frac: float = 0.8
+    orientation_eps: float = 0.002
+    gate_form: str = "shrink_only"
+
+    g_min: float = 0.25
+    q_off: float = -0.50
+    q_ref: float = 0.0
+    kappa_symmetric: float | None = None
+
+    c_trailing: int = 504
+    c_scale: float = 1.0
+    c_kappa: float = 0.25
+    c_min_history: int = 60
+    c_include_current: bool = False
+    c_g_max: float = 1.25
+
+    candidates: tuple[str, ...] = (
+        "F004BETA", "F010VALUE", "F013REV5", "F017IVOL", "F085SP_TTM",
+    )
+    allow_absent_candidates: tuple[str, ...] = ()
+
+    cache_dir: str = str(dynamic_ic_cache_dir())
+
+    def __post_init__(self) -> None:
+        if self.gate_form not in DYNAMIC_IC_GATE_FORMS:
+            raise ValueError(
+                f"gate_form must be one of {DYNAMIC_IC_GATE_FORMS}, "
+                f"got {self.gate_form!r}"
+            )
+        if self.gate_form not in DYNAMIC_IC_IMPLEMENTED_GATE_FORMS:
+            raise ValueError(
+                f"gate_form={self.gate_form!r} is recognised but not implemented; "
+                f"implemented forms are {DYNAMIC_IC_IMPLEMENTED_GATE_FORMS}. "
+                "Implement its builder before selecting it."
+            )
+        if self.window not in (126, 252):
+            raise ValueError(f"window must be 126 or 252, got {self.window}")
+        if self.gate_form == "symmetric" and self.kappa_symmetric is None:
+            raise ValueError(
+                "gate_form='symmetric' requires kappa_symmetric to be configured; "
+                "it stays None while form B is unused."
+            )
+        if self.signal_asof not in DYNAMIC_IC_SIGNAL_ASOF:
+            raise ValueError(
+                f"signal_asof must be one of {DYNAMIC_IC_SIGNAL_ASOF}, "
+                f"got {self.signal_asof!r}"
+            )
+        if self.label_horizon < 0:
+            raise ValueError(f"label_horizon must be >= 0, got {self.label_horizon}")
+        if not 0.0 <= self.min_eff_frac <= 1.0:
+            raise ValueError(
+                f"min_eff_frac must be in [0, 1], got {self.min_eff_frac}"
+            )
+        if not 0.0 <= self.orientation_eps <= 1.0:
+            raise ValueError(
+                f"orientation_eps must be in [0, 1], got {self.orientation_eps}"
+            )
+        if not 0.0 < self.g_min <= 1.0:
+            raise ValueError(f"g_min must be in (0, 1], got {self.g_min}")
+        if self.q_off >= 0.0:
+            raise ValueError(f"q_off must be < 0, got {self.q_off}")
+        if not 0.0 < self.c_kappa <= 1.0:
+            raise ValueError(f"c_kappa must be in (0, 1], got {self.c_kappa}")
+        if self.c_trailing <= 0:
+            raise ValueError(f"c_trailing must be > 0, got {self.c_trailing}")
+        if self.c_scale <= 0:
+            raise ValueError(f"c_scale must be > 0, got {self.c_scale}")
+        if not 0 < self.c_min_history <= max(self.c_trailing, 1):
+            raise ValueError(
+                "c_min_history must be in (0, c_trailing], got "
+                f"{self.c_min_history} with c_trailing={self.c_trailing}"
+            )
+        if not isinstance(self.c_include_current, bool):
+            raise ValueError(
+                "c_include_current must be given explicitly as a bool, got "
+                f"{self.c_include_current!r}"
+            )
+        if self.c_g_max < 1.0:
+            raise ValueError(f"c_g_max must be >= 1.0, got {self.c_g_max}")
+        if not self.candidates:
+            raise ValueError("candidates must not be empty")
+        duplicated = _find_duplicates(list(self.candidates))
+        if duplicated:
+            raise ValueError(f"Duplicated candidates: {duplicated}")
+        unknown_absent = [c for c in self.allow_absent_candidates
+                          if c not in self.candidates]
+        if unknown_absent:
+            raise ValueError(
+                "allow_absent_candidates declares an absence for factor(s) that "
+                f"are not registered candidates: {unknown_absent}. Registered "
+                f"candidates={list(self.candidates)}."
+            )
+
+    @property
+    def required_candidates(self) -> tuple[str, ...]:
+        """Candidates that must be present in a model's feature set."""
+        absent = set(self.allow_absent_candidates)
+        return tuple(c for c in self.candidates if c not in absent)
 
 
 @dataclass
@@ -30,13 +159,13 @@ class ExperimentConfig:
           for now.
 
     This class intentionally keeps all default paths and column names aligned
-    with the current experiment_003 setup.
+    with the current experiment_001 setup.
     """
 
     # ------------------------------------------------------------------
     # Input data
     # ------------------------------------------------------------------
-    data_path: str = "dataset/processed/factor_panel_1500_54_ind.parquet"
+    data_path: str = str(CURRENT_PANEL_PATH)
 
     date_col: str = "time"
     stock_col: str = "stock_id"
@@ -177,6 +306,23 @@ class ExperimentConfig:
     # Example: {"dlinear": {"F001SIZE": -1, "F003LIQUIDITY": -1}}
     model_feature_signs: dict[str, dict[str, int]] | None = None
 
+    # Dynamic-IC factor gate (V3). None = the gate is not built at all, which is
+    # the current production behaviour and keeps this code path zero-regression.
+    dynamic_ic: DynamicICConfig | None = None
+
+    # Stage-3 test opening for sealed-test runs.  When set, the model is loaded
+    # from this artifact instead of being trained, and the *unchanged*
+    # predict/evaluate code below runs.  Default None = train normally, so the
+    # original (non-sealed) path is untouched.
+    #
+    # The artifact is family-specific, and it must be the one the sealed run
+    # actually predicted with:
+    #   torch : the selected state_dict (``*_best_composite.pt`` when present,
+    #           else ``*_best_icir.pt``, else the bare ``<Class>.pt``)
+    #   tree  : the truncated booster ``<Class>_best<n>.txt`` (best_n is encoded
+    #           in the name, so the n-scan selection does not have to be replayed)
+    open_test_from_checkpoint: str | None = None
+
     # Per-model one-hot expansion.  Column → dummies, fit on train, applied to
     # all splits.  Columns listed here MUST be present in the raw panel (they
     # are force-loaded via _active_column_set) but are removed from the feature
@@ -227,12 +373,49 @@ class ExperimentConfig:
     train_end: str = ""
     valid_end: str = ""
 
+    # Tabular n_tree scan grid: candidates from n_scan_min to total trees,
+    # stepping by n_scan_step.  Fine grid (300..N by 100) since 2026-08-12:
+    # the old 500-step grid clipped the true peak at the lower endpoint
+    # (best_n=1500 was a boundary artifact; fine scan found 550-700).
+    n_scan_min: int = 300
+    n_scan_step: int = 100
+    # Optional cap on the scan grid's upper end.  None = the fitted booster's
+    # total tree count, which is always appended to the grid, so the step alone
+    # can never exclude it.  The cap is also DERIVED INTO lightgbm n_estimators by
+    # the walk-forward driver and enforced by check_trees_within_span, so capping
+    # the scan lowers the training cost instead of leaving trees trained and
+    # unscored.  A peak above the cap is still unreachable, so a best_n landing
+    # exactly on the cap is reported as a warning.
+    n_scan_max: int | None = None
+    # Tabular best_n selection metric: "total_return" (valid 1d Top50 net
+    # return, legacy), "rank_ic5" / "ic5" / "rank_ic_ir5" (5d-label
+    # statistics, consistent with the training target).
+    tabular_scan_metric: str = "total_return"
+
+    # Optional training-sample time weighting for tabular models.
+    #   None                       -> no weighting (current behavior)
+    #   "b1_2022_2024_0.3"         -> 2022-01-01 ~ 2024-02-22 weight 0.3, else 1.0
+    #   "w2_exclude_2022_2024"     -> same window weight 0.0 (hard-exclude proxy)
+    #   "b3_halflife_3y"           -> exponential decay w=2^(-age_years/3)
+    # Weights are normalized to mean 1.0 before training.
+    sample_weight_scheme: str | None = None
+
+    # Physical drop of a training-date window [start, end) (half-open).
+    # Applied to the training frame only after splitting; valid/test/returns
+    # and ensemble inputs are unaffected.
+    drop_train_window: tuple[str, str] | None = None
+
     # ------------------------------------------------------------------
     # General experiment settings
     # ------------------------------------------------------------------
     # Lock the dataset end-date for stable benchmarking.  When set, rows
     # after this date are dropped before splitting.  Empty string = use all data.
     end_date: str = ""
+
+    # Lock the dataset start-date.  When set, rows before this date are
+    # dropped before splitting, so a fixed calendar window (e.g. ten years)
+    # can be evaluated without touching the panel file.
+    start_date: str = ""
 
     # Date split ratio: (train, valid, test). Must sum to 1.0.
     split_ratio: Sequence[float] = (0.6, 0.2, 0.2)
@@ -250,6 +433,10 @@ class ExperimentConfig:
     torch_epochs: int = 10
     torch_patience: int = 1
     torch_batch_size: int = 4096
+    # Sequence dataset construction: "lazy" keeps a shared 2D feature store and
+    # cuts windows on demand (low memory); "eager" materializes the full
+    # [N, seq, F] array (legacy, small tests only).
+    sequence_build_mode: str = "lazy"
     torch_learning_rate: float = 7.5e-4
     torch_weight_decay: float = 0.0
     torch_device: str = "auto"
@@ -325,8 +512,8 @@ class ExperimentConfig:
     # ------------------------------------------------------------------
     # Outputs
     # ------------------------------------------------------------------
-    output_dir: str = "dataset/output/experiment_009"
-    report_path: str = "reports/experiment_007.md"
+    output_dir: str = str(experiment_dir("experiment_001"))
+    report_path: str = str(experiment_report("experiment_001"))
 
     # ------------------------------------------------------------------
     # Lightweight validation
@@ -373,6 +560,18 @@ class ExperimentConfig:
                 f"got {self.backtest_return_mode}"
             )
 
+        if self.sequence_build_mode not in {"lazy", "eager"}:
+            raise ValueError(
+                "sequence_build_mode must be one of {'lazy', 'eager'}, "
+                f"got {self.sequence_build_mode}"
+            )
+
+        if self.open_test_from_checkpoint is not None:
+            if not str(self.open_test_from_checkpoint).strip():
+                raise ValueError(
+                    "open_test_from_checkpoint must be a non-empty artifact path"
+                )
+
         if len(self.split_ratio) != 3:
             raise ValueError(
                 f"split_ratio must have three values: train, valid, test. "
@@ -402,6 +601,23 @@ class ExperimentConfig:
             raise ValueError(
                 f"target_horizon_days must be >= 0, got {self.target_horizon_days}"
             )
+
+        if self.dynamic_ic is not None and self.dynamic_ic.enabled:
+            registered = set(self.dynamic_ic.candidates)
+            global_features = set(self.feature_cols)
+            for model_name, cols in (self.model_feature_cols or {}).items():
+                if model_name not in set(self.model_names):
+                    continue
+                global_features |= set(cols)
+            required = set(self.dynamic_ic.required_candidates)
+            missing = sorted(required - global_features)
+            if missing:
+                raise ValueError(
+                    f"DynamicICConfig.candidates {missing} are absent from every "
+                    "configured feature set. Fix the spelling, or declare them in "
+                    "allow_absent_candidates when the absence is intended "
+                    f"(registered candidates={sorted(registered)})."
+                )
 
     @property
     def active_model_set(self) -> set[str]:
@@ -450,3 +666,4 @@ def _find_duplicates(values: Sequence[str]) -> list[str]:
         seen.add(value)
 
     return duplicates
+

@@ -302,3 +302,9 @@ ind.txt
 
 # Codex agent
 AGENTS.md
+
+# 外部参考仓库（Qlib / LEAN / pysystemtrade 等，仅本地阅读，不入库）
+ref/
+# 原始行情与运行日志（不入库）
+dataset/raw/
+logs/

@@ -111,6 +111,20 @@ def _build_top_n_weights(pred_df: pd.DataFrame, config: PortfolioConfig) -> pd.S
 
     n_select = min(config.top_n, len(sorted_df))
     selected = sorted_df.head(n_select)
+    if "limit_status" in selected.columns:
+        # Same order as the production account: the Top-N list is frozen first,
+        # un-buyable names are dropped afterwards and slots are NOT backfilled;
+        # the remaining names then share the full budget. Encoding follows
+        # src/experiment/evaluation.py::limit_up_mask (Tushare 2/3, legacy 1).
+        status = pd.to_numeric(selected["limit_status"], errors="coerce")
+        if status.isin([2, 3]).any():
+            blocked = status.isin([2, 3])
+        elif (status == -1).any():
+            blocked = status == 1
+        else:
+            blocked = status.isin([2, 3])
+        if blocked.any():
+            selected = selected[~blocked]
 
     stock_ids = selected[config.stock_col].reset_index(drop=True)
 

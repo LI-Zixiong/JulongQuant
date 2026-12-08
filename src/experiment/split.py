@@ -12,12 +12,56 @@ from typing import Sequence
 import pandas as pd
 
 
+def purge_cross_boundary_labels(
+    train_df: pd.DataFrame,
+    valid_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    *,
+    label_end_col: str,
+    valid_start: pd.Timestamp | None,
+    test_start: pd.Timestamp | None,
+    last_price_date: pd.Timestamp,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Drop rows whose label is settled by a close inside the next segment.
+
+    Date-based purging removes whole signal dates, which misses the case where
+    a suspended stock's label settles many trading days after its signal date.
+    Filtering per row on the row's own label end date is exact.
+    """
+    for name, df_ in (("train", train_df), ("valid", valid_df), ("test", test_df)):
+        if label_end_col not in df_.columns:
+            raise ValueError(
+                f"{label_end_col!r} is required to purge cross-boundary labels "
+                f"but is missing from the {name} split columns"
+            )
+
+    before = (len(train_df), len(valid_df), len(test_df))
+    if valid_start is not None:
+        train_df = train_df[train_df[label_end_col] < pd.Timestamp(valid_start)]
+    if test_start is not None:
+        valid_df = valid_df[valid_df[label_end_col] < pd.Timestamp(test_start)]
+    test_df = test_df[test_df[label_end_col] <= pd.Timestamp(last_price_date)]
+
+    train_df = train_df.reset_index(drop=True)
+    valid_df = valid_df.reset_index(drop=True)
+    test_df = test_df.reset_index(drop=True)
+    dropped = (before[0] - len(train_df), before[1] - len(valid_df), before[2] - len(test_df))
+    print(
+        f"  [split] label purge dropped rows: train={dropped[0]} "
+        f"valid={dropped[1]} test={dropped[2]}",
+        flush=True,
+    )
+    return train_df, valid_df, test_df
+
+
 def split_panel_by_date_ratio(
     df: pd.DataFrame,
     date_col: str,
     stock_col: str,
     split_ratio: Sequence[float] = (0.7, 0.1, 0.2),
     purge: int = 0,
+    label_end_col: str | None = None,
+    last_price_date: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, str, str]:
     """
     Split a panel DataFrame into chronological train / valid / test sets.
@@ -118,6 +162,18 @@ def split_panel_by_date_ratio(
     valid_df = work[work[date_col].isin(valid_dates)].copy().reset_index(drop=True)
     test_df = work[work[date_col].isin(test_dates)].copy().reset_index(drop=True)
 
+    if label_end_col is not None:
+        train_df, valid_df, test_df = purge_cross_boundary_labels(
+            train_df, valid_df, test_df,
+            label_end_col=label_end_col,
+            valid_start=valid_dates[0] if len(valid_dates) else None,
+            test_start=test_dates[0] if len(test_dates) else None,
+            last_price_date=(
+                pd.Timestamp(last_price_date) if last_price_date is not None
+                else unique_dates[-1]
+            ),
+        )
+
     if train_df.empty or valid_df.empty or test_df.empty:
         raise ValueError(
             "Date split produced an empty subset. "
@@ -168,6 +224,8 @@ def split_panel_by_dates(
     boundaries: tuple[str, str, str, str, str, str],
     purge: int = 6,
     target_horizon: int = 5,
+    label_end_col: str | None = None,
+    last_price_date: pd.Timestamp | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, str, str]:
     """Split panel by explicit date boundaries with purge for walk-forward.
 
@@ -189,11 +247,13 @@ def split_panel_by_dates(
         raise ValueError(f"target_horizon must be >= 0, got {target_horizon}")
     def _ts(s: str) -> pd.Timestamp:
         return pd.Timestamp(s)
+    # A zero-width test window (test_start == test_end) declares "no test
+    # split" — the production 7/3 mode where future returns are the test.
     if not (_ts(train_start) < _ts(train_end) <= _ts(valid_start)
-            < _ts(valid_end) <= _ts(test_start) < _ts(test_end)):
+            < _ts(valid_end) <= _ts(test_start) <= _ts(test_end)):
         raise ValueError(
             "Boundaries must satisfy: "
-            "train_start < train_end <= valid_start < valid_end <= test_start < test_end. "
+            "train_start < train_end <= valid_start < valid_end <= test_start <= test_end. "
             f"Got: train=[{train_start},{train_end}) "
             f"valid=[{valid_start},{valid_end}) "
             f"test=[{test_start},{test_end})"
@@ -219,33 +279,60 @@ def split_panel_by_dates(
 
     # -- purge --
     if purge > 0:
-        if len(train_dates) > purge:
-            train_dates = train_dates[:-purge]
-        if len(valid_dates) > purge:
-            valid_dates = valid_dates[:-purge]
+        if len(train_dates) <= purge or len(valid_dates) <= purge:
+            raise ValueError(
+                "purge would empty a split. "
+                f"train_dates={len(train_dates)}, valid_dates={len(valid_dates)}, "
+                f"purge={purge}. Shorten purge or widen the boundary windows."
+            )
+        train_dates = train_dates[:-purge]
+        valid_dates = valid_dates[:-purge]
 
     # Test: drop dates too close to data end for target label to settle.
     # Use trading-day index, not calendar days — weekends/holidays would bias.
+    # When per-row label_end is supplied the settlement rule is enforced on the
+    # label itself (purge_cross_boundary_labels), so this date clamp would only
+    # discard valid signal dates: the frame has already lost the tail rows whose
+    # label is NaN, and clamping again double-counts the horizon.
     buffer = target_horizon + 1
-    if len(all_dates) <= buffer:
-        raise ValueError(
-            f"Not enough trading dates ({len(all_dates)}) for "
-            f"target_horizon={target_horizon} buffer ({buffer})"
-        )
-    last_usable = all_dates[-(buffer + 1)]
-    test_dates = test_dates[test_dates <= last_usable]
+    if label_end_col is None:
+        if len(all_dates) <= buffer:
+            raise ValueError(
+                f"Not enough trading dates ({len(all_dates)}) for "
+                f"target_horizon={target_horizon} buffer ({buffer})"
+            )
+        last_usable = all_dates[-(buffer + 1)]
+        test_dates = test_dates[test_dates <= last_usable]
 
     train_df = work[work[date_col].isin(train_dates)].copy().reset_index(drop=True)
     valid_df = work[work[date_col].isin(valid_dates)].copy().reset_index(drop=True)
     test_df = work[work[date_col].isin(test_dates)].copy().reset_index(drop=True)
 
+    if label_end_col is not None:
+        train_df, valid_df, test_df = purge_cross_boundary_labels(
+            train_df, valid_df, test_df,
+            label_end_col=label_end_col,
+            valid_start=valid_dates[0] if len(valid_dates) else None,
+            test_start=test_dates[0] if len(test_dates) else None,
+            last_price_date=(
+                pd.Timestamp(last_price_date) if last_price_date is not None
+                else all_dates[-1]
+            ),
+        )
+
     for name, df_, dates_ in [("train", train_df, train_dates),
                                ("valid", valid_df, valid_dates),
                                ("test", test_df, test_dates)]:
-        if df_.empty:
+        if df_.empty and name != "test":
             raise ValueError(
                 f"{name} split is empty: {len(dates_)} dates matched after purge, "
                 f"but no rows in panel. boundaries={boundaries}, purge={purge}"
+            )
+        if df_.empty and name == "test":
+            print(
+                f"  [split] test split is empty (zero-width window) — "
+                f"production mode, no test evaluation.",
+                flush=True,
             )
 
     return train_df, valid_df, test_df, str(train_dates[-1]), str(valid_dates[-1])

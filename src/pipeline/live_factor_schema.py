@@ -42,7 +42,10 @@ _HISTORY_OVERRIDES: dict[str, int] = {
     "F038TURNZ20": 20, "F039VSTD20": 20, "F040PVCORR20": 21,
     "F041RETVOLCORR20": 21, "F042AMTCORR20": 20,
     "F043SLOPE20": 20, "F044RSQR20": 20, "F045RESI20": 20,
-    "F046LIMITUP20": 20, "F047LIMITDN20": 20, "F048LIMITSTREAKUP": 20,
+    "F046LIMITUP20": 20, "F047LIMITDN20": 20,
+    # F048 is an unbounded limit-up streak (cumcount); 20d would reset the
+    # streak at the tail boundary. 260d covers any realistic A-share streak.
+    "F048LIMITSTREAKUP": 260,
     "F049ROE": 1, "F050ROA": 1, "F051GPM": 1, "F052CFOA": 1,
     "F053RD_INTENSITY": 1, "F054RECEIVABLE_RATIO": 1, "F055IND": 1,
     "F056GAP_UP_FAIL": 2, "F057INTRA1": 1, "F058O2O_RET5": 6,
@@ -64,6 +67,15 @@ _HISTORY_OVERRIDES: dict[str, int] = {
     "F097INT_BURDEN": 1, "F098DIV_PAYOUT": 1,
     # These implementations use a 4*63 daily lag after PIT financial mapping.
     "F099AR_MINUS_REV": 253, "F100INV_MINUS_REV": 253,
+    # V3 meta/event factors (F101-F106). Event columns are precomputed in the
+    # base panel by merge_event_pit; F106 needs a 4*63-day revenue tail for the
+    # rolling-4 TTM (same convention as F099/F100).
+    "F101FORECAST_EARN": 1,
+    "F102EXPRESS_REVISION": 1,
+    "F103HOLDER_CONC": 1,
+    "F104UNLOCK_PRESSURE_60": 1,
+    "F105GOODWILL_ASSET": 1,
+    "F106FIXED_ASSET_TURN": 253,
 }
 
 _FAMILY_BY_PRECOMPUTE = {
@@ -86,6 +98,7 @@ _FINANCIAL_FACTORS = {
     "F021CFP", "F022GPTA", "F023ACCRUAL", "F024ASSETGR",
     "F049ROE", "F050ROA", "F051GPM", "F052CFOA", "F053RD_INTENSITY",
     "F054RECEIVABLE_RATIO", *[f"F{i:03d}" for i in range(88, 101)],
+    "F105GOODWILL_ASSET", "F106FIXED_ASSET_TURN",
 }
 
 

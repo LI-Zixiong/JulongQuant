@@ -8,6 +8,7 @@ backtest return frame.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +19,33 @@ from src.data.preprocess import PreprocessConfig, preprocess_panel_data
 from src.experiment.config import ExperimentConfig
 from src.experiment.returns import build_experiment_returns
 from src.experiment.split import split_panel_by_date_ratio, split_panel_by_dates
+
+_LABEL_HORIZON_PATTERN = re.compile(r"^(\d+)d")
+
+
+def attach_label_end(
+    df: pd.DataFrame,
+    date_col: str,
+    stock_col: str,
+    target_col: str,
+) -> pd.Series:
+    """Date on which each row's forward label is settled.
+
+    Mirrors ``build_targets``: a row's label is the ratio between its close and
+    the close of its ``horizon``-th next row *within the same stock*, so the
+    settlement date is the date of that next row.  Under suspension that date
+    can sit far beyond the signal date, which plain date-based purging misses.
+    """
+    match = _LABEL_HORIZON_PATTERN.match(target_col)
+    if match is None:
+        raise ValueError(
+            f"target_col {target_col!r} does not start with a horizon like '5d'; "
+            "cannot derive the label settlement date."
+        )
+    horizon = int(match.group(1))
+    return df.groupby(stock_col, sort=False)[date_col].transform(
+        lambda s: s.shift(-horizon)
+    )
 
 
 @dataclass
@@ -207,7 +235,14 @@ def prepare_experiment_data(config: ExperimentConfig) -> ExperimentData:
         drop_missing_target=False,
     )
     missing_target = inference_df[config.target_col].isna()
+    if "label_end" not in inference_df.columns:
+        inference_df["label_end"] = attach_label_end(
+            inference_df, config.date_col, config.stock_col, config.target_col
+        )
     clean_df = inference_df.loc[~missing_target].copy().reset_index(drop=True)
+    # Settlement can use a close from a row with a NaN label (the panel tail),
+    # so the last price date must come from the unfiltered frame.
+    label_last_price_date = pd.Timestamp(inference_df[config.date_col].max())
     preprocess_report["dropped_missing_target_rows"] = int(missing_target.sum())
     preprocess_report["output_rows"] = int(len(clean_df))
 
@@ -217,6 +252,12 @@ def prepare_experiment_data(config: ExperimentConfig) -> ExperimentData:
         ].reset_index(drop=True)
         preprocess_report["end_date_filtered_rows"] = int(len(clean_df))
 
+    if getattr(config, "start_date", ""):
+        clean_df = clean_df[
+            clean_df[config.date_col] >= pd.Timestamp(config.start_date)
+        ].reset_index(drop=True)
+        preprocess_report["start_date_filtered_rows"] = int(len(clean_df))
+
     if config.date_boundaries is not None:
         train_df, valid_df, test_df, train_end, valid_end = split_panel_by_dates(
             df=clean_df,
@@ -225,6 +266,8 @@ def prepare_experiment_data(config: ExperimentConfig) -> ExperimentData:
             boundaries=config.date_boundaries,
             purge=config.purge_days,
             target_horizon=config.target_horizon_days,
+            label_end_col="label_end",
+            last_price_date=label_last_price_date,
         )
     else:
         train_df, valid_df, test_df, train_end, valid_end = split_panel_by_date_ratio(
@@ -233,6 +276,8 @@ def prepare_experiment_data(config: ExperimentConfig) -> ExperimentData:
             stock_col=config.stock_col,
             split_ratio=config.split_ratio,
             purge=config.purge_days,
+            label_end_col="label_end",
+            last_price_date=label_last_price_date,
         )
 
     config.train_end = train_end
@@ -250,6 +295,19 @@ def prepare_experiment_data(config: ExperimentConfig) -> ExperimentData:
         source_col=config.backtest_return_source,
         source_mode=config.backtest_return_mode,
     )
+
+    if config.end_date:
+        end_ts = pd.Timestamp(config.end_date)
+        later_dates = sorted(
+            returns_df.loc[
+                returns_df[config.date_col] > end_ts, config.date_col
+            ].unique()
+        )
+        if later_dates:
+            max_return_date = later_dates[0]
+            returns_df = returns_df[
+                returns_df[config.date_col] <= max_return_date
+            ].reset_index(drop=True)
 
     split_sizes = {
         "train_rows": len(train_df),

@@ -39,13 +39,14 @@ class BacktestCorrectionTests(unittest.TestCase):
     )
     self.assertEqual(set(aligned["stock_id"]), {"A", "B"})
 
-    # A remains the true T-day Top-1. Paper mode must fail loudly instead of
-    # secretly replacing it with B using knowledge of T+1 availability.
-    with self.assertRaisesRegex(ValueError, "Missing next-period returns"):
-        run_backtest(
-            aligned, returns, _top_n(1), return_col="return_1d",
-            date_col="time", stock_col="stock_id",
-        )
+    # A remains the true T-day Top-1 and earns 0 on its suspension day;
+    # B is NOT secretly substituted using knowledge of T+1 availability.
+    result = run_backtest(
+        aligned, returns, _top_n(1), return_col="return_1d",
+        date_col="time", stock_col="stock_id",
+    )
+    self.assertEqual(list(result["daily_weights"].iloc[0].index), ["A"])
+    self.assertAlmostEqual(result["summary"]["total_return"], 0.0)
 
 
  def test_turnover_and_cost_use_post_return_drift_weights(self):

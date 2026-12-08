@@ -13,10 +13,12 @@ Outputs (all in --output-dir):
     selected_factors.txt    — final factor list (copy-paste into ExperimentConfig)
     summary.txt             — human-readable summary
 """
+
 import argparse
 import sys
 from pathlib import Path
 
+from src.config.paths import LEGACY_FACTOR_PANEL, REPORTS
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -25,9 +27,9 @@ import pandas as pd
 
 
 # ── Defaults ──────────────────────────────────────────────
-DEF_FACTOR_PANEL = "dataset/processed/factor_panel_54_ind.parquet"
+DEF_FACTOR_PANEL = str(LEGACY_FACTOR_PANEL)
 DEF_TARGET = "5d_next_raw"
-DEF_OUTPUT_DIR = "reports/factor_audit"
+DEF_OUTPUT_DIR = str(REPORTS / "factor_audit")
 DEF_ICIR_MIN = 0.15
 DEF_CORR_MAX = 0.85
 DEF_DROP_MISSING = 0.50
@@ -268,3 +270,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

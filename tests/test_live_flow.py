@@ -16,7 +16,16 @@ def _project_file(flat_name: str, project_relative: str) -> Path:
     return flat if flat.exists() else ROOT / project_relative
 
 
+_SRC_STUB_KEYS = ("src", "src.backtest", "src.backtest.metrics")
+
+
 def _load_real_backtest():
+    # The stubs exist only for the duration of exec_module: a bare ModuleType has
+    # no __path__, so leaving `src` in sys.modules makes every later import of an
+    # as-yet-unloaded src.* submodule fail with "'src' is not a package" (and would
+    # hand the stub metrics module to any test that imported it).  real_backtest.py
+    # binds summarize_backtest at module level, so restoring afterwards is safe.
+    saved = {k: sys.modules.get(k) for k in _SRC_STUB_KEYS}
     src = types.ModuleType("src")
     backtest = types.ModuleType("src.backtest")
     metrics = types.ModuleType("src.backtest.metrics")
@@ -30,14 +39,22 @@ def _load_real_backtest():
                 "hit_rate": float((values > 0).mean())}
 
     metrics.summarize_backtest = summarize_backtest
-    sys.modules.update({"src": src, "src.backtest": backtest, "src.backtest.metrics": metrics})
-    path = _project_file("real_backtest.py", "src/backtest/real_backtest.py")
-    spec = importlib.util.spec_from_file_location("real_backtest_under_test", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    try:
+        sys.modules.update(
+            {"src": src, "src.backtest": backtest, "src.backtest.metrics": metrics})
+        path = _project_file("real_backtest.py", "src/backtest/real_backtest.py")
+        spec = importlib.util.spec_from_file_location("real_backtest_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        for key, original in saved.items():
+            if original is None:
+                sys.modules.pop(key, None)
+            else:
+                sys.modules[key] = original
 
 
 RB = _load_real_backtest()

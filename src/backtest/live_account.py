@@ -13,9 +13,11 @@ import pandas as pd
 
 from src.backtest.ensemble_utils import normalize_keys, smooth_predictions
 from src.backtest.real_backtest import RealBacktestConfig, run_real_backtest
+from src.config.write_guard import guard_write
 from src.pipeline.live_store import LiveStore
 
-MODELS = ("lightgbm", "dlinear", "gated_dwtcn")
+# V2 live ensemble: dual DLinear (new79 + old79) + GDCN (C sm10, 2026-08-10).
+MODELS = ("dlin_new79", "dlin_old79", "gdcn")
 OPTIONAL_PRICE_COLUMNS = (
     "up_limit", "high_limit", "limit_up_price", "down_limit", "low_limit",
     "limit_down_price", "is_paused", "paused", "suspend", "suspended",
@@ -39,16 +41,34 @@ def _atomic_json(value: dict, path: Path) -> None:
 
 def load_live_predictions(
     exp_dir: Path, smooth_window: int, start: pd.Timestamp,
+    models: tuple[str, ...] = MODELS,
 ) -> pd.DataFrame:
     """Load frozen model predictions, smooth, rank, and compute EW score."""
     merged = None
-    for model in MODELS:
+    date_sets: dict[str, set[pd.Timestamp]] = {}
+    for model in models:
         path = exp_dir / f"predictions_live_{model}.parquet"
         if not path.exists():
             raise FileNotFoundError(f"Missing live prediction: {path}")
         part = normalize_keys(pd.read_parquet(path))
+        dup = int(part.duplicated(["time", "stock_id"]).sum())
+        if dup:
+            print(f"  [warn] {model}: {dup} duplicate (time, stock_id) rows kept last", flush=True)
         part = part[["time", "stock_id", "y_pred"]].rename(columns={"y_pred": model})
+        part = part.drop_duplicates(["time", "stock_id"], keep="last")
+        date_sets[model] = set(pd.to_datetime(part["time"]).unique())
         merged = part if merged is None else merged.merge(part, on=["time", "stock_id"], how="inner")
+    if merged is None or merged.empty:
+        raise ValueError(f"No overlapping prediction rows across models {models}")
+    union = set().union(*date_sets.values())
+    inter = set.intersection(*date_sets.values())
+    lost = sorted(union - inter)
+    if lost:
+        print(
+            f"  [warn] prediction handoff: {len(lost)} date(s) dropped by inner join "
+            f"({[str(pd.Timestamp(d).date()) for d in lost][:5]})",
+            flush=True,
+        )
     merged = merged.drop_duplicates(["time", "stock_id"], keep="last")
     merged = merged.sort_values(["time", "stock_id"]).reset_index(drop=True)
     dates = sorted(pd.to_datetime(merged["time"].unique()))
@@ -58,10 +78,16 @@ def load_live_predictions(
             f"EW {smooth_window}d needs {smooth_window - 1} warm-up dates before {start.date()}, "
             f"but predictions_live_* contain only {len(before)}. Run live_predict.py again."
         )
-    smoothed = smooth_predictions(merged, MODELS, smooth_window)
-    for model in MODELS:
+    if smooth_window > 1 and len(before) == smooth_window - 1:
+        print(
+            f"  [warn] warm-up has no slack: exactly {len(before)} dates before "
+            f"{start.date()}; adding a model or date gap will break the ledger",
+            flush=True,
+        )
+    smoothed = smooth_predictions(merged, models, smooth_window)
+    for model in models:
         smoothed[f"{model}_rank"] = smoothed.groupby("time")[model].rank(pct=True)
-    rank_cols = [f"{m}_rank" for m in MODELS]
+    rank_cols = [f"{m}_rank" for m in models]
     smoothed["ew_score"] = smoothed[rank_cols].mean(axis=1)
     smoothed["rank"] = smoothed.groupby("time")["ew_score"].rank(method="first", ascending=False)
     return smoothed[smoothed["time"] >= start].sort_values(["time", "rank"]).reset_index(drop=True)
@@ -180,8 +206,10 @@ def build_ledger(
     regime_defense_score: float | None = None,
     regime_danger_ratio: float = 0.80,
     regime_recovery_steps: int = 3,
+    models: tuple[str, ...] = MODELS,
+    dividend_path: str | Path | None = None,
 ) -> dict:
-    scores = load_live_predictions(exp_dir, smooth_window, start)
+    scores = load_live_predictions(exp_dir, smooth_window, start, models=models)
     store = LiveStore()
     prices = load_prices(price_path, start, store=store)
     config = RealBacktestConfig(
@@ -201,7 +229,17 @@ def build_ledger(
         regime_danger_ratio=regime_danger_ratio,
         regime_recovery_steps=regime_recovery_steps,
     )
-    result = run_real_backtest(scores, prices, config=config)
+    dividends = None
+    if dividend_path:
+        _div_path = Path(dividend_path)
+        if not _div_path.exists():
+            raise FileNotFoundError(f"dividend file not found: {_div_path}")
+        dividends = pd.read_parquet(_div_path)
+        if "stock_id" not in dividends.columns and "ts_code" in dividends.columns:
+            dividends["stock_id"] = dividends["ts_code"].astype(str).str[:6].str.zfill(6)
+        if "stock_id" in dividends.columns:
+            dividends["stock_id"] = dividends["stock_id"].astype(str).str.zfill(6)
+    result = run_real_backtest(scores, prices, config=config, dividends=dividends)
     account, trades, orders = _website_ledger_tables(result, config)
     summary = dict(result["summary"])
     summary.update({
@@ -224,6 +262,11 @@ def build_ledger(
             "lot_size": int(config.lot_size),
         },
     })
+    for name in ("real_account_ew5d.parquet", "real_returns_ew5d.parquet",
+                 "real_positions_ew5d.parquet", "real_trades_ew5d.parquet",
+                 "real_orders_ew5d.parquet", "real_scores_ew5d.parquet",
+                 "real_summary_ew5d.json"):
+        guard_write(output_dir / name, purpose="account ledger", allow=True)
     _atomic_parquet(account, output_dir / "real_account_ew5d.parquet")
     _atomic_parquet(result["daily_returns"].rename("strategy_return").reset_index(),
                     output_dir / "real_returns_ew5d.parquet")

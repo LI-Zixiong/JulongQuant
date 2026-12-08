@@ -2,6 +2,7 @@
 Utilities for generating model predictions from BuiltDataset objects.
 """
 
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,10 +13,15 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+
+
 from src.data.dataset_builder import BuiltDataset
+from src.data.lazy_sequence import LazyWindowArray
 
 
+from src.config.paths import OUTPUT
 @dataclass
+
 class PredictionConfig:
     """
     Configuration for generating predictions.
@@ -92,14 +98,18 @@ def _predict_with_torch_model(model: nn.Module, dataset: BuiltDataset, config: P
     model = model.to(device)
     model.eval()
 
-    X_tensor = torch.as_tensor(dataset.X, dtype=torch.float32)
     ind_id = getattr(dataset, "industry_id", None)
-    if ind_id is not None:
-        ind_tensor = torch.as_tensor(ind_id, dtype=torch.long)
-        tensor_dataset = TensorDataset(X_tensor, ind_tensor)
+    if isinstance(dataset.X, LazyWindowArray):
+        torch_dataset = _LazyPredictionDataset(dataset.X, ind_id)
     else:
-        tensor_dataset = TensorDataset(X_tensor)
-    data_loader = DataLoader(tensor_dataset, batch_size=config.batch_size, shuffle=False)
+        X_tensor = torch.as_tensor(dataset.X, dtype=torch.float32)
+        if ind_id is not None:
+            ind_tensor = torch.as_tensor(ind_id, dtype=torch.long)
+            torch_dataset = TensorDataset(X_tensor, ind_tensor)
+        else:
+            torch_dataset = TensorDataset(X_tensor)
+    data_loader = DataLoader(torch_dataset, batch_size=config.batch_size,
+                             shuffle=False)
 
     preds_list: list[np.ndarray] = []
 
@@ -118,6 +128,23 @@ def _predict_with_torch_model(model: nn.Module, dataset: BuiltDataset, config: P
 
     preds = np.concatenate(preds_list, axis=0).reshape(-1)
     return _to_1d_prediction(preds, expected_len=dataset.X.shape[0])
+
+
+class _LazyPredictionDataset(torch.utils.data.Dataset):
+    """torch Dataset over a LazyWindowArray for inference (no full copy)."""
+
+    def __init__(self, x_lazy, industry_id=None) -> None:
+        self.x = x_lazy
+        self.ind = industry_id
+
+    def __len__(self) -> int:
+        return len(self.x)
+
+    def __getitem__(self, i: int):
+        xt = torch.as_tensor(self.x[i], dtype=torch.float32)
+        if self.ind is not None:
+            return xt, torch.as_tensor(self.ind[i], dtype=torch.long)
+        return xt
 
 def generate_predictions(
     model: Any,
@@ -238,7 +265,7 @@ if __name__ == "__main__":
 
     output_path = save_predictions(
         pred_df=pred_df,
-        output_path="dataset/output/smoke_test/dummy_predictions.parquet",
+        output_path=str(OUTPUT / "smoke_test" / "dummy_predictions.parquet"),
     )
 
     print(pred_df.head())

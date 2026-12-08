@@ -33,6 +33,7 @@ Outputs:
 
 from __future__ import annotations
 
+
 import argparse
 import sys
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ from typing import Callable, Iterable
 import numpy as np
 import pandas as pd
 
+from src.config.paths import LEGACY_FACTOR_PANEL, LEGACY_HS300_INDEX, LEGACY_UNIFIED_DAILY, STRATEGY_BEST_RIDGE_SCORE, STRATEGY_ENSEMBLE_RESULTS, STRATEGY_V1_DIR
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if not (PROJECT_ROOT / "src").exists():
     PROJECT_ROOT = Path.cwd()
@@ -56,12 +58,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    score_test_path: Path = Path("reports/strategy_v1/best_ridge_score_test.parquet")
+    score_test_path: Path = STRATEGY_BEST_RIDGE_SCORE
     score_valid_path: Path | None = None
     score_col: str = "_best_ridge"
-    returns_path: Path = Path("dataset/processed/unified_daily_panel.parquet")
-    factor_path: Path = Path("dataset/processed/factor_panel_54_ind.parquet")
-    output_dir: Path = Path("reports/strategy_v1")
+    returns_path: Path = LEGACY_UNIFIED_DAILY
+    factor_path: Path = LEGACY_FACTOR_PANEL
+    output_dir: Path = STRATEGY_V1_DIR
 
     topn_list: tuple[int, ...] = (50, 100, 150)
     default_top_n: int = 100
@@ -73,10 +75,10 @@ class StrategyConfig:
     sell_cost: float = 0.0008
 
     # Ensemble baseline path for comparison rows in the output summary.
-    ensemble_results_path: Path = Path("reports/strategy_v1/ensemble_results.csv")
+    ensemble_results_path: Path = STRATEGY_ENSEMBLE_RESULTS
 
     # Optional bull/bear experiment. If the file does not exist, it is skipped.
-    index_path: Path = Path("dataset/input/original_data/TRD_Index.csv")
+    index_path: Path = LEGACY_HS300_INDEX
     index_code: int = 300
     bull_lookback: int = 60
     bull_top_n: int | None = 100
@@ -674,12 +676,12 @@ def parse_float_tuple(text: str) -> tuple[float, ...]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run lightweight Strategy V1 portfolio-construction variants.")
-    parser.add_argument("--score-test-path", type=Path, default=Path("reports/strategy_v1/best_ridge_score_test.parquet"))
+    parser.add_argument("--score-test-path", type=Path, default=STRATEGY_BEST_RIDGE_SCORE)
     parser.add_argument("--score-valid-path", type=Path, default=None)
     parser.add_argument("--score-col", type=str, default="_best_ridge")
-    parser.add_argument("--returns-path", type=Path, default=Path("dataset/processed/unified_daily_panel.parquet"))
-    parser.add_argument("--factor-path", type=Path, default=Path("dataset/processed/factor_panel_54_ind.parquet"))
-    parser.add_argument("--output-dir", type=Path, default=Path("reports/strategy_v1"))
+    parser.add_argument("--returns-path", type=Path, default=LEGACY_UNIFIED_DAILY)
+    parser.add_argument("--factor-path", type=Path, default=LEGACY_FACTOR_PANEL)
+    parser.add_argument("--output-dir", type=Path, default=STRATEGY_V1_DIR)
     parser.add_argument("--topn-list", type=parse_int_tuple, default=(50, 100, 150))
     parser.add_argument("--default-top-n", type=int, default=100)
     parser.add_argument("--buffer-rank", type=int, default=150)
@@ -687,7 +689,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-limit-filter", action="store_true")
     parser.add_argument("--buy-cost", type=float, default=0.0003)
     parser.add_argument("--sell-cost", type=float, default=0.0008)
-    parser.add_argument("--index-path", type=Path, default=Path("dataset/input/original_data/TRD_Index.csv"))
+    parser.add_argument("--index-path", type=Path, default=LEGACY_HS300_INDEX)
     parser.add_argument("--index-code", type=int, default=300)
     parser.add_argument("--bull-lookback", type=int, default=60)
     parser.add_argument("--bull-top-n", type=int, default=100)
@@ -718,7 +720,7 @@ def main() -> None:
         bull_top_n=args.bull_top_n,
         bear_top_n=args.bear_top_n,
         run_bull_bear=not args.no_bull_bear,
-        ensemble_results_path=Path("reports/strategy_v1/ensemble_results.csv"),
+        ensemble_results_path=STRATEGY_ENSEMBLE_RESULTS,
     )
     config.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -766,3 +768,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

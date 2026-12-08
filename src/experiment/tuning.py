@@ -13,6 +13,7 @@ Design:
 
 from __future__ import annotations
 
+
 import copy
 import itertools
 import json
@@ -22,11 +23,15 @@ from typing import Any, Mapping, Sequence
 
 import pandas as pd
 
+
+
 from src.experiment.config import ExperimentConfig
 from src.experiment.runner import run_experiment
 
 
+from src.config.paths import OUTPUT, REPORTS
 @dataclass
+
 class TuningResult:
     """
     Result bundle returned by run_grid_search.
@@ -41,8 +46,8 @@ def run_grid_search(
     base_config: ExperimentConfig,
     grid: Mapping[str, Sequence[Any]],
     tuning_name: str,
-    output_root: str | Path = "dataset/output/tuning",
-    report_root: str | Path = "reports/tuning",
+    output_root: str | Path = str(OUTPUT / "tuning"),
+    report_root: str | Path = str(REPORTS / "tuning"),
     sort_by: str = "valid_rank_ic_ir",
     ascending: bool = False,
     continue_on_error: bool = True,

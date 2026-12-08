@@ -19,22 +19,33 @@ backtest engines remain in their own src modules.
 
 from __future__ import annotations
 
+import gc
 import warnings
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
+import torch
 
 # LightGBM uses np.array for features; feature names warning is just noise.
 warnings.filterwarnings("ignore", message="X does not have valid feature names")
 
 from src.backtest.engine import TransactionCostConfig
 from src.backtest.portfolio import PortfolioConfig
+from src.config.write_guard import guard_write
 from src.data.dataset_builder import PanelDatasetBuilder
 from src.experiment.config import ExperimentConfig
 from src.experiment.data import ExperimentData, expand_onehot_columns, prepare_experiment_data
+from src.experiment.dynamic_ic import align_gate_to_rows
 from src.experiment.evaluation import evaluate_prediction_split
+from src.experiment.industry import (
+    apply_industry_ids,
+    build_industry_mapping,
+    describe_industry_coverage,
+)
+from src.experiment.evaluation import limit_up_mask
 from src.experiment.model_factory import (
     build_experiment_model,
     get_active_tabular_models,
@@ -48,7 +59,12 @@ from src.predict.generate_predictions import (
     save_predictions,
 )
 from src.train.train_tabular import train_tabular_model
-from src.train.train_torch import TorchTrainConfig, train_torch_model
+from src.train.train_torch import (
+    TorchTrainConfig,
+    _load_state_dict_safely,
+    _resolve_device,
+    train_torch_model,
+)
 from src.utils.seed import set_seed
 
 
@@ -66,6 +82,100 @@ def _save_model_features(output_dir: Path, model_name: str, cols: tuple[str, ...
     import json as _json
     path = output_dir / f"model_features_{model_name}.json"
     path.write_text(_json.dumps(list(cols), ensure_ascii=False), encoding="utf-8")
+
+
+def _rmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    y_true = np.asarray(y_true, dtype="float64").reshape(-1)
+    y_pred = np.asarray(y_pred, dtype="float64").reshape(-1)
+    return float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
+
+
+def _save_truncated_tabular_model(
+    model: Any,
+    best_n: int,
+    output_dir: Path,
+    model_name: str,
+) -> Path:
+    """Persist a booster truncated at best_n as the deployable model asset.
+
+    The full-tree model written by train_tabular_model stays untouched as the
+    audit asset; this file is what research predictions actually used.
+    """
+    import lightgbm as lgb
+
+    inner = getattr(model, "model", model)
+    cls_name = model.__class__.__name__
+    if isinstance(inner, lgb.Booster):
+        booster = inner
+    elif hasattr(inner, "booster_"):
+        booster = inner.booster_
+    else:
+        # XGBoost: truncated persistence not supported by this wrapper; the
+        # full model saved by train_tabular_model is the deployable asset.
+        return Path(output_dir) / "models" / model_name / f"{cls_name}.json"
+
+    path = Path(output_dir) / "models" / model_name / f"{cls_name}_best{int(best_n)}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    booster.save_model(str(path), num_iteration=int(best_n))
+    check = lgb.Booster(model_file=str(path))
+    if check.num_trees() != int(best_n):
+        raise RuntimeError(
+            f"Truncated model tree count mismatch: expected {best_n}, "
+            f"got {check.num_trees()} at {path}"
+        )
+    return path
+
+
+def _save_lightgbm_contract(
+    output_dir: Path,
+    cols: tuple[str, ...],
+    cat_indices: list[int],
+    ind_to_id: dict,
+    config: ExperimentConfig,
+    best_n: int | None,
+    total_n: int | None,
+) -> Path:
+    """Save the full feature contract needed to reload a LightGBM model."""
+    import json as _json
+    import lightgbm as lgb
+
+    model_features = list(cols) + (["industry_id"] if cat_indices else [])
+    contract = {
+        "model": "lightgbm",
+        "continuous_features": list(cols),
+        "model_features": model_features,
+        "categorical_feature_indices": [int(i) for i in cat_indices],
+        "industry_mapping": {str(k): int(v) for k, v in ind_to_id.items()},
+        "id_to_code": {str(v): int(k) for k, v in ind_to_id.items()},
+        "unknown_industry_id": 0,
+        "target_col": config.target_col,
+        "return_col": config.return_col,
+        "backtest_return_mode": config.backtest_return_mode,
+        "backtest_return_source": config.backtest_return_source,
+        "end_date": config.end_date,
+        "seed": config.seed,
+        "best_n": int(best_n) if best_n is not None else None,
+        "total_n": int(total_n) if total_n is not None else None,
+        "lightgbm_version": lgb.__version__,
+    }
+    path = Path(output_dir) / "models" / "lightgbm" / "lightgbm_contract.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_json.dumps(contract, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def _git_commit() -> str:
+    import subprocess
+
+    try:
+        root = Path(__file__).resolve().parents[2]
+        out = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+        return out.stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
 
 
 def _apply_feature_signs(
@@ -138,6 +248,89 @@ def _persist_industry_mapping(
     )
 
 
+def _apply_dynamic_gate(
+    df: pd.DataFrame,
+    artifacts: Any,
+    config: ExperimentConfig,
+    model_name: str,
+) -> pd.DataFrame:
+    """Multiply one frame's candidate factors by the gate of each row's own date.
+
+    Called once per frame on every train / valid / test / live path.  The gate
+    covers all registered candidates; a model only multiplies the candidates its
+    own feature set actually contains, and any registered candidate that is
+    missing from that feature set must already be declared in
+    ``allow_absent_candidates`` (checked when the gate is resolved).
+
+    ``artifacts=None`` returns the frame untouched, which is the production
+    default.
+    """
+    if artifacts is None:
+        return df
+    gate = artifacts.gate
+    cols = _model_features(model_name, config)
+    present = [c for c in gate.columns if c in cols]
+    if not present:
+        return df
+    return align_gate_to_rows(df, gate, date_col=config.date_col, factor_cols=present)
+
+
+def _resolve_run_gate(
+    config: ExperimentConfig,
+    data: ExperimentData,
+) -> Any:
+    """Build (or load) this run's fold gate, or return ``None`` when disabled.
+
+    The orientation source dates come from the run's own purged train split,
+    so the gate is fitted on exactly the segment the models train on.
+    """
+    from src.experiment.dynamic_ic import build_candidate_gate
+
+    cfg = config.dynamic_ic
+    if cfg is None or not cfg.enabled:
+        return None
+
+    train_dates = pd.DatetimeIndex(
+        pd.to_datetime(data.train_df[config.date_col]).dt.normalize().unique()
+    ).sort_values()
+    valid_start = (
+        pd.Timestamp(data.valid_df[config.date_col].min())
+        if not data.valid_df.empty else None
+    )
+    artifacts = build_candidate_gate(
+        cfg,
+        train_source_dates=train_dates,
+        valid_start=valid_start,
+        periods_per_year=config.periods_per_year,
+    )
+
+    print(
+        f"[dynamic_ic] gate {cfg.gate_form} w={cfg.window} "
+        f"min_eff={artifacts.min_eff} label={cfg.label} "
+        f"h={cfg.label_horizon} asof={cfg.signal_asof} "
+        f"cache={'hit' if artifacts.cache_hit else 'miss'} "
+        f"key={artifacts.cache_key}"
+    )
+    print(f"[dynamic_ic] orientation: {artifacts.orientation}")
+    for split_name, start, end in (
+        ("train", train_dates.min(), train_dates.max()),
+        ("valid", valid_start, pd.Timestamp(data.valid_df[config.date_col].max())
+         if not data.valid_df.empty else None),
+        ("test", pd.Timestamp(data.test_df[config.date_col].min())
+         if not data.test_df.empty else None,
+         pd.Timestamp(data.test_df[config.date_col].max())
+         if not data.test_df.empty else None),
+    ):
+        if start is None or end is None:
+            continue
+        cov = artifacts.coverage(split_start=start, split_end=end + pd.Timedelta(days=1))
+        print(
+            f"[dynamic_ic] coverage {split_name}: {cov['dates']} dates, "
+            f"{cov['any_factor_gated_dates']} with any factor gated"
+        )
+    return artifacts
+
+
 def run_experiment(config: ExperimentConfig | None = None) -> dict[str, Any]:
     """
     Run one full experiment.
@@ -159,10 +352,58 @@ def run_experiment(config: ExperimentConfig | None = None) -> dict[str, Any]:
 
     set_seed(config.seed)
 
-    output_dir = Path(config.output_dir)
+    output_dir = guard_write(Path(config.output_dir) / "run_manifest.json",
+                             purpose="experiment output").parent
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    import json as _json
+
+    _manifest_path = output_dir / "run_manifest.json"
+    _manifest = {
+        "started_at": pd.Timestamp.now().isoformat(),
+        "git_commit": _git_commit(),
+        "data_path": str(config.data_path),
+        "end_date": config.end_date,
+        "model_names": list(config.model_names),
+        "model_params": {
+            str(k): dict(v) if isinstance(v, dict) else v
+            for k, v in (config.model_params or {}).items()
+        },
+        "seed": config.seed,
+        "target_col": config.target_col,
+        "return_col": config.return_col,
+        "backtest_return_mode": config.backtest_return_mode,
+        "backtest_return_source": config.backtest_return_source,
+    }
+    from src.experiment.manifest import build_run_contract
+
+    _features = {
+        name: list((config.model_feature_cols or {}).get(name, config.feature_cols))
+        for name in config.model_names
+    }
+    _manifest["contract"] = build_run_contract(
+        data_path=config.data_path,
+        features=_features,
+        strategy={
+            "top_n": config.top_n,
+            "target_col": config.target_col,
+            "return_col": config.return_col,
+            "backtest_return_mode": config.backtest_return_mode,
+            "backtest_return_source": config.backtest_return_source,
+            "split_ratio": list(config.split_ratio),
+            "seed": config.seed,
+        },
+    )
+    _manifest_path.write_text(
+        _json.dumps(_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
     data = prepare_experiment_data(config)
+    # raw/clean frames are unused after splitting; drop them so torch training
+    # does not thrash Windows memory compression (was holding ~7GB stale).
+    data.raw_df = None
+    data.clean_df = None
+    gc.collect()
 
     portfolio_config = PortfolioConfig(
         strategy="top_n",
@@ -177,6 +418,8 @@ def run_experiment(config: ExperimentConfig | None = None) -> dict[str, Any]:
     tabular_names = get_active_tabular_models(config)
     torch_names = get_active_torch_models(config)
 
+    dynamic_gate = _resolve_run_gate(config, data)
+
     if tabular_names:
         tabular_results = _run_tabular_models(
             config=config,
@@ -185,6 +428,7 @@ def run_experiment(config: ExperimentConfig | None = None) -> dict[str, Any]:
             output_dir=output_dir,
             portfolio_config=portfolio_config,
             cost_config=cost_config,
+            dynamic_gate=dynamic_gate,
         )
         model_results.update(tabular_results)
 
@@ -196,6 +440,7 @@ def run_experiment(config: ExperimentConfig | None = None) -> dict[str, Any]:
             output_dir=output_dir,
             portfolio_config=portfolio_config,
             cost_config=cost_config,
+            dynamic_gate=dynamic_gate,
         )
         model_results.update(torch_results)
 
@@ -225,6 +470,42 @@ def run_experiment(config: ExperimentConfig | None = None) -> dict[str, Any]:
     print(f"\nModel comparison saved to: {comparison_path}")
     print(f"Report saved to: {report_path}")
 
+    models_summary = {}
+    for name, rec in model_results.items():
+        ts = rec.get("train_summary", {})
+        models_summary[name] = {
+            "model_family": rec.get("model_family"),
+            "best_n": ts.get("best_n"),
+            "total_n": ts.get("total_n"),
+            "best_model_path": ts.get("best_model_path"),
+            "contract_path": ts.get("contract_path"),
+            "valid_sharpe": rec.get("valid_backtest_summary", {}).get("sharpe_ratio"),
+            "test_sharpe": rec.get("test_backtest_summary", {}).get("sharpe_ratio"),
+            "test_total_return": rec.get("test_backtest_summary", {}).get("total_return"),
+        }
+    from src.experiment.manifest import add_industry_contract, add_prediction_contract
+
+    if "contract" in _manifest:
+        add_industry_contract(
+            _manifest["contract"], output_dir / "models" / "dlinear" / "industry_mapping.json"
+        )
+        add_prediction_contract(
+            _manifest["contract"],
+            {name: output_dir / f"predictions_test_{name}.parquet" for name in config.model_names},
+        )
+    _manifest.update({
+        "finished_at": pd.Timestamp.now().isoformat(),
+        "split": {
+            "train_end": config.train_end,
+            "valid_end": config.valid_end,
+            "split_sizes": data.split_sizes,
+        },
+        "models": models_summary,
+    })
+    _manifest_path.write_text(
+        _json.dumps(_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
     return {
         "config": config,
         "data": data,
@@ -239,13 +520,68 @@ def _get_total_trees(model) -> int:
     inner = model.model
     if hasattr(inner, "booster_"):
         return inner.booster_.num_trees()
+    # A raw lgb.Booster (stage-3 opening) exposes num_trees() directly.  Without
+    # this branch the except-fallback below returned 1, and _tabular_predict_at_n
+    # would then silently predict with a single tree.
+    if hasattr(inner, "num_trees"):
+        return int(inner.num_trees())
     try:
         return inner.get_booster().num_boosted_rounds()
     except Exception:
         return 1
 
 
-def _tabular_predict_at_n(model, dataset, n, date_col, stock_col):
+def scan_span(config, total_trees: int) -> int:
+    """Upper end of the n_tree scan grid for a booster holding *total_trees*.
+
+    Single source of truth for the ``n_scan_max`` cap: ``_tabular_n_scan`` uses it
+    to build the grid, ``_run_tabular_models`` uses it to refuse training trees
+    that could never be scored, and the walk-forward driver uses it to derive
+    ``n_estimators`` so the two can never diverge.
+    """
+    cap = getattr(config, "n_scan_max", None)
+    if cap is None:
+        return total_trees
+    return min(int(cap), total_trees)
+
+
+def check_trees_within_span(model_name: str, total_trees: int, config) -> int:
+    """Refuse a fit whose trees could never be scored; return the scan span.
+
+    The ``n_scan_max`` cap moves the top of the grid, so a booster trained past it
+    keeps trees the scan can never reach (a 1000 cap over a 3000-tree fit threw
+    away two thirds of every fit).  The walk-forward driver derives
+    ``n_estimators`` from the same span, so this only fires for an entry point
+    that sets the two independently.
+    """
+    span = scan_span(config, total_trees)
+    if total_trees > span:
+        raise ValueError(
+            f"{model_name}: n_estimators={total_trees} exceeds the n_tree scan "
+            f"span {span} (n_scan_max={getattr(config, 'n_scan_max', None)}), so "
+            f"{total_trees - span} tree(s) would be trained and never scored. "
+            f"Set n_estimators={span} or raise n_scan_max."
+        )
+    return span
+
+
+def refine_candidates(
+    best_n: int, r_step: int, lo: int, hi: int, seen: set[int],
+) -> list[int]:
+    """Next refine points for *best_n*, or [] when there is nothing new to try.
+
+    Candidates land strictly inside ``(lo, hi)`` so a peak sitting on either grid
+    endpoint only refines inward and the scan never extrapolates past the range
+    the coarse stage actually covered.
+    """
+    if r_step < 1:
+        return []
+    return sorted(
+        n for n in {best_n - r_step, best_n + r_step} - seen if lo < n < hi
+    )
+
+
+def _tabular_predict_at_n(model, dataset, n, date_col, stock_col, model_name=None):
     """Predict using first N trees, return pred_df with meta columns."""
     inner = model.model
     X = dataset.X
@@ -257,29 +593,162 @@ def _tabular_predict_at_n(model, dataset, n, date_col, stock_col):
     pred_df = dataset.meta.copy()
     pred_df["y_pred"] = y_pred
     pred_df["y_true"] = dataset.y
+    if model_name is not None:
+        pred_df["model_name"] = model_name
     return pred_df
+
+
+def _build_tabular_sample_weight(
+    train_data: Any,
+    config: ExperimentConfig,
+) -> np.ndarray | None:
+    """Build per-row training sample weights from config.sample_weight_scheme."""
+    scheme = config.sample_weight_scheme
+    if scheme is None:
+        return None
+    dates = pd.to_datetime(train_data.meta[config.date_col])
+    if scheme == "b1_2022_2024_0.3":
+        mask = (dates >= pd.Timestamp("2022-01-01")) & (
+            dates < pd.Timestamp("2024-02-22")
+        )
+        weights = np.where(mask, 0.3, 1.0)
+    elif scheme == "w2_exclude_2022_2024":
+        mask = (dates >= pd.Timestamp("2022-01-01")) & (
+            dates < pd.Timestamp("2024-02-22")
+        )
+        weights = np.where(mask, 0.0, 1.0)
+    elif scheme == "t_tail3":
+        # Explicit tail weighting: the label's cross-sectional rank decides how
+        # much a row counts (top 20% -> 1.0, mid -> 0.3, bottom -> 0.1).
+        ranks = pd.Series(np.asarray(train_data.y, dtype="float64")).groupby(
+            dates.to_numpy()
+        ).rank(pct=True)
+        r = ranks.to_numpy()
+        weights = np.where(r >= 0.8, 1.0, np.where(r >= 0.3, 0.3, 0.1))
+    elif scheme.startswith("b3_halflife_"):
+        hl_years = float(scheme.rsplit("_", 1)[-1][:-1])
+        train_end = pd.Timestamp(config.train_end)
+        age_years = (train_end - dates).dt.days / 365.25
+        weights = np.exp(-np.log(2.0) * age_years / hl_years)
+    else:
+        raise ValueError(
+            f"Unknown sample_weight_scheme {scheme!r}; expected None, "
+            "b1_2022_2024_0.3, w2_exclude_2022_2024, t_tail3, or b3_halflife_<n>y"
+        )
+    weights = weights / weights.mean()
+    return weights.astype("float64")
+
+
+def _load_tabular_for_open_test(
+    model: Any,
+    artifact: Path,
+    model_name: str,
+) -> tuple[Any, int, dict[str, Any]]:
+    """Load a truncated LightGBM booster for stage-3 test opening.
+
+    The sealed run predicted with the booster truncated at ``best_n``, which
+    ``_save_truncated_tabular_model`` names ``<Class>_best<n>.txt``.  Because
+    ``best_n`` is in the filename, the n-scan does not have to be replayed --
+    but the selection rule must be read from the artifact name, never guessed.
+    """
+    import lightgbm as lgb
+    import re
+
+    match = re.search(r"_best(\d+)\.txt$", artifact.name)
+    if match is None:
+        raise ValueError(
+            "a tree cell must be opened from its truncated booster "
+            f"<Class>_best<n>.txt, got {artifact.name!r}. The bare "
+            "<Class>.txt is the full-tree audit asset and is NOT what "
+            "predictions used."
+        )
+    best_n = int(match.group(1))
+    booster = lgb.Booster(model_file=str(artifact))
+    if booster.num_trees() != best_n:
+        raise RuntimeError(
+            f"truncated booster {artifact.name} holds {booster.num_trees()} "
+            f"trees, expected best_n={best_n}"
+        )
+    model.model = booster
+    summary = {
+        "model_family": "tabular",
+        "opened_from_checkpoint": True,
+        "trained": False,
+        "best_n": best_n,
+        "best_model_path": str(artifact),
+        "total_n": None,
+    }
+    print(
+        f"  [{model_name}] OPEN-TEST: loaded {artifact} "
+        f"({booster.num_trees()} trees, best_n={best_n}); training and n_scan "
+        f"skipped",
+        flush=True,
+    )
+    return model, best_n, summary
 
 
 def _tabular_n_scan(
     model, valid_data, data, config, portfolio_config,
     cost_config, model_name, output_dir,
 ):
-    """Scan candidate n_tree values, pick best by valid total return."""
-    total_trees = _get_total_trees(model)
-    # 5 evenly-spaced candidates from 20%→100% of total trees
-    step = max(1, total_trees // 5)
-    candidates = sorted(set(
-        [step, step * 2, step * 3, step * 4, total_trees]
-    ))
-    candidates = [c for c in candidates if c <= total_trees]
-    if not candidates:
-        candidates = [total_trees]
-    best_n = candidates[0]
-    best_valid_ret = -float("inf")
-    scan_records = []
+    """Scan candidate n_tree values, pick best by valid total return.
 
-    print("  n_scan:", end="", flush=True)
-    for n in candidates:
+    Two-stage scan:
+
+    1. a **coarse grid** = ``range(config.n_scan_min, scan_top + 1,
+       config.n_scan_step)`` plus ``scan_top``.  With the production defaults
+       (``n_scan_min=300``, ``n_scan_step=100``) that is a **28-point sweep**, not
+       the 5-point grid this docstring used to claim; the fine step dates from the
+       2026-08-12 audit, which found that with the previous 1500/500 grid the
+       selected ``best_n`` sat on the grid's lower endpoint while the true peak was
+       below it (``mds/LGBM_P4_SCAN_20260812.md``);
+    2. **refine** around the coarse peak, halving the step each pass down to
+       ``step/4`` (so step=400 refines at 200 then 100).  Endpoint peaks only
+       refine inward (no extrapolation beyond the grid).
+
+    ``scan_top`` is ``scan_span(config, total_trees)``: the ``n_scan_max`` cap can
+    only move a grid point, it cannot shrink a booster that was already trained.
+    ``n_estimators`` is derived from the same value by the driver and
+    ``_run_tabular_models`` refuses to train past it, so the cap can never leave
+    unscored trees behind -- which is what happened when a 1000 cap sat on top of
+    a 3000-tree fit.
+
+    Each point costs one truncated prediction (scales with n) **plus a full valid
+    evaluation** (IC, spread and a complete backtest).  The prediction dominates:
+    measured 9.81 ms/tree against a flat ~5 s evaluation, so a 28-point sweep is
+    ~10 min while the LightGBM fit itself is only ~5 min.
+    """
+    total_trees = _get_total_trees(model)
+    step = max(1, config.n_scan_step)
+    # ``scan_top`` is always a grid point, so the cap has to move it.  The cap is
+    # mirrored into ``n_estimators`` by the driver and enforced as a refusal to
+    # train above it in ``_run_tabular_models``; with both in place every fitted
+    # tree is scannable, which this inline ``min()`` alone did not guarantee.
+    scan_top = scan_span(config, total_trees)
+    coarse = sorted({
+        n for n in range(config.n_scan_min, scan_top + 1, step)
+    } | {scan_top})
+    coarse = [c for c in coarse if c <= scan_top]
+    if not coarse:
+        coarse = [scan_top]
+    best_n = coarse[0]
+    best_valid_ret = -float("inf")
+    best_score = -float("inf")
+    scan_metric = getattr(config, "tabular_scan_metric", "total_return")
+    scan_records: list[dict[str, object]] = []
+
+    def _scan_score(valid_eval: dict[str, Any]) -> float:
+        metrics = valid_eval["metrics"]
+        if scan_metric == "rank_ic5":
+            return float(metrics.get("valid_rank_ic_mean", -float("inf")))
+        if scan_metric == "ic5":
+            return float(metrics.get("valid_ic_mean", -float("inf")))
+        if scan_metric == "rank_ic_ir5":
+            return float(metrics.get("valid_rank_ic_ir", -float("inf")))
+        return float(valid_eval["backtest_result"]["summary"]["total_return"])
+
+    def evaluate(n: int) -> None:
+        nonlocal best_n, best_valid_ret, best_score
         valid_pred = _tabular_predict_at_n(
             model, valid_data, n, config.date_col, config.stock_col,
         )
@@ -294,25 +763,52 @@ def _tabular_n_scan(
         v_ret = valid_eval["backtest_result"]["summary"]["total_return"]
         v_sr = valid_eval["backtest_result"]["summary"]["sharpe_ratio"]
         v_to = valid_eval["backtest_result"]["summary"]["mean_turnover"]
-
+        score = _scan_score(valid_eval)
         scan_records.append({
             "n_tree": n,
             "valid_total_return": v_ret,
             "valid_sharpe": v_sr,
             "valid_turnover": v_to,
+            "scan_metric": scan_metric,
+            "scan_score": score,
         })
-        marker = "*" if v_ret > best_valid_ret else ""
-        print(f" {n}:{v_ret:.3f}{marker}", end="", flush=True)
-        if v_ret > best_valid_ret:
+        marker = "*" if score > best_score else ""
+        print(f" {n}:{v_ret:.3f}({score:.4f}){marker}", end="", flush=True)
+        if score > best_score:
+            best_score = score
             best_valid_ret = v_ret
             best_n = n
+
+    print("  n_scan:", end="", flush=True)
+    for n in coarse:
+        evaluate(n)
+
+    # Stages 2..k: halve the refine step around the current peak down to step/4,
+    # so a coarse first stage costs few points while the final granularity stays
+    # fine.  Candidates always land strictly inside (coarse[0], scan_top): a peak
+    # on either endpoint only refines inward, never extrapolating beyond the grid.
+    lo, hi = coarse[0], coarse[-1]
+    seen = set(coarse)
+    for r_step in (step // 2, step // 4):
+        candidates = refine_candidates(best_n, r_step, lo, hi, seen)
+        if not candidates:
+            continue
+        print(" refine:", end="", flush=True)
+        for n in candidates:
+            evaluate(n)
+            seen.add(n)
     print(flush=True)
 
-    scan_df = pd.DataFrame(scan_records)
+    scan_df = pd.DataFrame(scan_records).sort_values("n_tree")
     scan_path = output_dir / f"n_scan_{model_name}.csv"
     scan_df.to_csv(scan_path, index=False)
     print(f"  best_n={best_n}  valid_ret={best_valid_ret:.4f}"
-          f"  total_trees={total_trees}")
+          f"  scan_metric={scan_metric} score={best_score:.4f}"
+          f"  scan_top={scan_top}  total_trees={total_trees}")
+    if best_n == scan_top:
+        print(f"  [warn] best_n sits ON the scan ceiling {scan_top}: the true peak may "
+              f"lie above it, so this cell's n is a lower bound -- raise n_scan_max "
+              f"(n_estimators follows it) and re-run to confirm", flush=True)
     print(f"  scan saved to {scan_path}")
 
     return best_n, best_valid_ret, scan_records
@@ -333,7 +829,9 @@ def _filter_train_limit_up_entry(
 
     df = train_df.sort_values([stock_col, date_col])
     before = len(df)
-    keep = df["limit_status"].ne(1) | df["limit_status"].isna()
+    # Drop T-day limit-up rows (not executable at T close). Encoding-aware:
+    # official 2/3 or legacy 1.
+    keep = ~limit_up_mask(df["limit_status"]) | df["limit_status"].isna()
     df = df[keep].copy()
     after = len(df)
     pct = (1 - after / before) * 100 if before else 0
@@ -348,6 +846,7 @@ def _run_tabular_models(
     output_dir: Path,
     portfolio_config: PortfolioConfig,
     cost_config: TransactionCostConfig,
+    dynamic_gate: pd.DataFrame | None = None,
 ) -> dict[str, dict[str, Any]]:
     """
     Train, predict, and evaluate active tabular models.
@@ -362,29 +861,43 @@ def _run_tabular_models(
         train_df = _filter_train_limit_up_entry(
             data.train_df.copy(), config.date_col, config.stock_col,
         )
+        if config.drop_train_window is not None:
+            drop_start = pd.Timestamp(config.drop_train_window[0])
+            drop_end = pd.Timestamp(config.drop_train_window[1])
+            in_window = (train_df[config.date_col] >= drop_start) & (
+                train_df[config.date_col] < drop_end
+            )
+            before = len(train_df)
+            train_df = train_df.loc[~in_window].reset_index(drop=True)
+            print(f"  [drop_train_window] {before:,} → {len(train_df):,} rows "
+                  f"({before - len(train_df):,} dropped)")
         valid_df = data.valid_df.copy()
         test_df = data.test_df.copy()
         _apply_feature_signs(train_df, model_name, config)
         _apply_feature_signs(valid_df, model_name, config)
         _apply_feature_signs(test_df, model_name, config)
+        _apply_dynamic_gate(train_df, dynamic_gate, config, model_name)
+        _apply_dynamic_gate(valid_df, dynamic_gate, config, model_name)
+        _apply_dynamic_gate(test_df, dynamic_gate, config, model_name)
 
         # Append industry_id as native categorical for LightGBM
         _cat_indices: list[int] = []
         _expanded_cols = list(cols)
+        ind_to_id: dict = {}
         if model_name == "lightgbm" and "industry_sw" in train_df.columns:
-            all_ind = pd.concat([
-                train_df["industry_sw"], valid_df["industry_sw"], test_df["industry_sw"]
-            ]).dropna().astype(int)
-            if not all_ind.empty:
-                unique_ind = sorted(all_ind.unique())
-                ind_to_id = {v: i + 1 for i, v in enumerate(unique_ind)}
+            ind_to_id, _n_ind_ids, ind_coverage = build_industry_mapping(
+                train_df, valid_df, test_df
+            )
+            if ind_to_id:
                 for df in (train_df, valid_df, test_df):
-                    df["industry_id"] = (
-                        df["industry_sw"].fillna(-1).astype(int).map(ind_to_id).fillna(0).astype("int64")
-                    )
+                    apply_industry_ids(df, ind_to_id)
                 _expanded_cols.append("industry_id")
                 _cat_indices = [len(_expanded_cols) - 1]
-                print(f"  [{model_name}] industry_id categorical: idx={_cat_indices[0]}, {len(unique_ind)} categories")
+                print(
+                    f"  [{model_name}] industry_id categorical: idx={_cat_indices[0]}, "
+                    f"{_n_ind_ids} ids (0=UNKNOWN, fit on train)"
+                )
+                print(describe_industry_coverage(model_name, ind_coverage))
 
         builder_meta = list(config.meta_cols)
         if _cat_indices:
@@ -401,23 +914,20 @@ def _run_tabular_models(
 
         train_data = builder.build_tabular_dataset(train_df)
         valid_data = builder.build_tabular_dataset(valid_df)
-        test_data = builder.build_tabular_dataset(test_df)
+        test_data = (
+            builder.build_tabular_dataset(test_df)
+            if not test_df.empty else None
+        )
 
         live_date = pd.Timestamp(data.inference_df[config.date_col].max())
         live_df = data.inference_df.loc[
             data.inference_df[config.date_col].eq(live_date)
         ].copy()
         _apply_feature_signs(live_df, model_name, config)
+        _apply_dynamic_gate(live_df, dynamic_gate, config, model_name)
 
         if _cat_indices and "industry_sw" in live_df.columns:
-            all_ind = pd.concat([
-                train_df["industry_sw"], valid_df["industry_sw"], test_df["industry_sw"]
-            ]).dropna().astype(int)
-            unique_ind = sorted(all_ind.unique())
-            ind_to_id = {v: i + 1 for i, v in enumerate(unique_ind)}
-            live_df["industry_id"] = (
-                live_df["industry_sw"].fillna(-1).astype(int).map(ind_to_id).fillna(0).astype("int64")
-            )
+            apply_industry_ids(live_df, ind_to_id)
 
         live_data = builder.build_tabular_dataset(live_df, require_target=False)
 
@@ -440,39 +950,108 @@ def _run_tabular_models(
         # Reset again so training-time randomness, if any, also starts from the
         # same state in single-model and multi-model runs.
         set_seed(config.seed)
-        train_summary = train_tabular_model(
-            model=model,
-            train_data=train_data,
-            valid_data=valid_data,
-            output_dir=output_dir / "models" / model_name,
-        )
+        train_weight = _build_tabular_sample_weight(train_data, config)
+        if config.open_test_from_checkpoint is not None:
+            model, best_n, train_summary = _load_tabular_for_open_test(
+                model=model,
+                artifact=Path(config.open_test_from_checkpoint),
+                model_name=model_name,
+            )
+        else:
+            # Read the CONFIGURED tree count, not _get_total_trees(model): the
+            # booster does not exist before fit(), so _get_total_trees falls back
+            # to 1 and the banner printed "fitting up to 1 trees".
+            total_trees = int(
+                (config.model_params or {}).get(model_name, {}).get("n_estimators")
+                or _get_total_trees(model)
+            )
+            span = check_trees_within_span(model_name, total_trees, config)
+            print(f"  [{model_name}] fitting up to {total_trees} trees "
+                  f"(all scannable: scan span={span}) "
+                  f"(may be silent for minutes), then scanning n_tree on valid",
+                  flush=True)
+            train_summary = train_tabular_model(
+                model=model,
+                train_data=train_data,
+                valid_data=valid_data,
+                output_dir=output_dir / "models" / model_name,
+                sample_weight=train_weight,
+            )
 
-        # Save feature list alongside model for audit reproducibility
+            # ── n_tree scan: pick best_n by valid total return ──
+            best_n, best_valid_ret, scan_records = _tabular_n_scan(
+                model=model,
+                valid_data=valid_data,
+                data=data,
+                config=config,
+                portfolio_config=portfolio_config,
+                cost_config=cost_config,
+                model_name=model_name,
+                output_dir=output_dir,
+            )
+            train_summary["best_n"] = best_n
+            train_summary["best_valid_ret"] = best_valid_ret
+
+        # Shared tail: an opened cell rebuilds the same artifacts the trained cell
+        # wrote, so it stays self-contained and independently auditable.
         _save_model_features(output_dir, model_name, cols)
 
-        # ── n_tree scan: pick best_n by valid total return ──
-        best_n, best_valid_ret, scan_records = _tabular_n_scan(
-            model=model,
-            valid_data=valid_data,
-            data=data,
-            config=config,
-            portfolio_config=portfolio_config,
-            cost_config=cost_config,
-            model_name=model_name,
-            output_dir=output_dir,
-        )
         train_summary["best_n"] = best_n
-        train_summary["best_valid_ret"] = best_valid_ret
+        # Persist the truncated best_n booster as the deployable model asset.
+        train_summary["best_model_path"] = str(_save_truncated_tabular_model(
+            model=model,
+            best_n=best_n,
+            output_dir=output_dir,
+            model_name=model_name,
+        ))
+
+        # RMSE at best_n.  Research predictions use best_n, while
+        # train_tabular_model's RMSE used the full tree count.  For an opened
+        # cell this doubles as a cross-check against the sealed run.
+        inner_model = getattr(model, "model", model)
+        if hasattr(inner_model, "booster_"):
+            train_pred_best = inner_model.predict(train_data.X, num_iteration=best_n)
+            valid_pred_best = inner_model.predict(valid_data.X, num_iteration=best_n)
+        else:
+            train_pred_best = inner_model.predict(
+                train_data.X, iteration_range=(0, best_n)
+            )
+            valid_pred_best = inner_model.predict(
+                valid_data.X, iteration_range=(0, best_n)
+            )
+        train_summary["train_rmse_best_n"] = _rmse(train_data.y, train_pred_best)
+        train_summary["valid_rmse_best_n"] = _rmse(valid_data.y, valid_pred_best)
+
+        # Save the full LightGBM reload contract (features + industry mapping).
+        if model_name == "lightgbm" and _cat_indices:
+            train_summary["contract_path"] = str(_save_lightgbm_contract(
+                output_dir=output_dir,
+                cols=cols,
+                cat_indices=_cat_indices,
+                ind_to_id=ind_to_id,
+                config=config,
+                best_n=best_n,
+                total_n=train_summary.get("total_n"),
+            ))
 
         # ── Predict with best_n, bypass generate_predictions ──
         valid_pred_df = _tabular_predict_at_n(
             model, valid_data, best_n, config.date_col, config.stock_col,
+            model_name=model_name,
         )
-        test_pred_df = _tabular_predict_at_n(
-            model, test_data, best_n, config.date_col, config.stock_col,
+        test_pred_df = (
+            _tabular_predict_at_n(
+                model, test_data, best_n, config.date_col, config.stock_col,
+                model_name=model_name,
+            )
+            if test_data is not None
+            else pd.DataFrame(
+                columns=[config.date_col, config.stock_col, "y_true", "y_pred", "model_name"]
+            )
         )
         live_pred_df = _tabular_predict_at_n(
             model, live_data, best_n, config.date_col, config.stock_col,
+            model_name=model_name,
         )
 
         prediction_paths = _save_prediction_outputs(
@@ -517,9 +1096,12 @@ def _run_tabular_models(
             test_eval=test_eval,
         )
 
+        best_valid_ret = train_summary.get("best_valid_ret")
+        ret_note = (f"{best_valid_ret:.4f}" if isinstance(best_valid_ret, (int, float))
+                    else "n/a (opened from checkpoint)")
         print(f"{model_name} completed."
               f"\n  best_n={best_n}"
-              f"  best_valid_ret={best_valid_ret:.4f}"
+              f"  best_valid_ret={ret_note}"
               f"  total_n={train_summary.get('total_n', 'N/A')}")
         print("Valid metrics:")
         print(valid_eval["backtest_summary"])
@@ -536,6 +1118,7 @@ def _run_torch_models(
     output_dir: Path,
     portfolio_config: PortfolioConfig,
     cost_config: TransactionCostConfig,
+    dynamic_gate: pd.DataFrame | None = None,
 ) -> dict[str, dict[str, Any]]:
     """
     Train, predict, and evaluate active torch sequence models.
@@ -580,6 +1163,9 @@ def _run_torch_models(
         _apply_feature_signs(train_df, sign_model, config)
         _apply_feature_signs(valid_df, sign_model, config)
         _apply_feature_signs(test_df, sign_model, config)
+        _apply_dynamic_gate(train_df, dynamic_gate, config, sign_model)
+        _apply_dynamic_gate(valid_df, dynamic_gate, config, sign_model)
+        _apply_dynamic_gate(test_df, dynamic_gate, config, sign_model)
 
         # One-hot expansion: per-model categorical → dummy columns.
         # Expands feature_cols in-place so the builder sees the dummies.
@@ -602,19 +1188,15 @@ def _run_torch_models(
         # industry_sw is already in meta_cols. Map to 0..N-1 for nn.Embedding.
         _n_industries = 0
         _ind_to_id: dict = {}
-        if "industry_sw" in train_df.columns and not train_df["industry_sw"].dropna().empty:
-            all_ind = pd.concat([
-                train_df["industry_sw"], valid_df["industry_sw"], test_df["industry_sw"]
-            ]).dropna().astype(int)
-            unique_ind = sorted(all_ind.unique())
-            # UNKNOWN → 0, real industries → 1..N
-            _ind_to_id = {v: i + 1 for i, v in enumerate(unique_ind)}
+        if "industry_sw" in train_df.columns:
+            _ind_to_id, _n_industries, ind_coverage = build_industry_mapping(
+                train_df, valid_df, test_df
+            )
+        if _ind_to_id:
             for df in (train_df, valid_df, test_df):
-                df["industry_id"] = (
-                    df["industry_sw"].fillna(-1).astype(int).map(_ind_to_id).fillna(0).astype("int64")
-                )
-            _n_industries = len(unique_ind) + 1  # +1 for UNKNOWN=0
-            print(f"  industry_id: {_n_industries} categories (0=UNKNOWN, 1..{len(unique_ind)}={unique_ind[:5]}...)")
+                apply_industry_ids(df, _ind_to_id)
+            print(f"  industry_id: {_n_industries} categories (0=UNKNOWN, fit on train)")
+            print(describe_industry_coverage("sequence", ind_coverage))
 
             if "dlinear" in names:
                 dlinear_params = get_model_params("dlinear", config)
@@ -642,20 +1224,42 @@ def _run_torch_models(
         # split by the window end date. This keeps validation/test warm-up
         # history available without leaking future targets: each sample still
         # belongs to the split of its endpoint row.
-        train_data, valid_data, test_data = builder.build_sequence_splits_from_frames(
-            train_df=train_df,
-            valid_df=valid_df,
-            test_df=test_df,
-        )
-        if valid_data is None or test_data is None:
+        if config.sequence_build_mode == "lazy":
+            from src.data.lazy_sequence import build_lazy_sequence_splits_from_frames
+            train_data, valid_data, test_data = \
+                build_lazy_sequence_splits_from_frames(
+                    train_df=train_df,
+                    valid_df=valid_df,
+                    test_df=test_df if not test_df.empty else None,
+                    feature_cols=expanded_cols,
+                    target_col=config.target_col,
+                    date_col=config.date_col,
+                    stock_col=config.stock_col,
+                    seq_len=seq_len,
+                    meta_cols=builder_meta,
+                )
+        else:
+            train_data, valid_data, test_data = builder.build_sequence_splits_from_frames(
+                train_df=train_df,
+                valid_df=valid_df,
+                test_df=test_df if not test_df.empty else None,
+            )
+        if valid_data is None or (test_data is None and not test_df.empty):
             raise RuntimeError(
                 "Failed to build non-empty valid/test sequence datasets. "
                 f"seq_len={seq_len}, models={names}"
             )
+        # The lazy/eager datasets are self-contained; split frames are no
+        # longer needed and hold ~3GB.  Release before training.
+        del train_df, valid_df, test_df
+        gc.collect()
 
         live_date = pd.Timestamp(data.inference_df[config.date_col].max())
         live_frame = data.inference_df.copy()
         _apply_feature_signs(live_frame, sign_model, config)
+        # Gate before the seq_len tail: each timestep then carries the gate of
+        # its own date, exactly as in train/valid/test.
+        _apply_dynamic_gate(live_frame, dynamic_gate, config, sign_model)
         live_frame = (
             live_frame.sort_values([config.stock_col, config.date_col])
             .groupby(config.stock_col, sort=False)
@@ -708,39 +1312,67 @@ def _run_torch_models(
             # Reset again so training-time randomness (dropout, CUDA kernels,
             # DataLoader shuffling if enabled) is also independent of model order.
             set_seed(config.seed)
-            ttc = TorchTrainConfig(
-                epochs=int(params["epochs"]),
-                patience=int(params.get("patience", config.torch_patience)),
-                batch_size=config.torch_batch_size,
-                learning_rate=float(params["lr"]),
-                weight_decay=float(params["wd"]),
-                device=config.torch_device,
-                seed=config.seed,
-                date_col=config.date_col,
-                enable_compile=bool(params.get("enable_compile", False)),
-                loss_type=str(params.get("loss_type", "mse")),
-                # Forward RankNet-specific params (use defaults when absent)
-                rank_pos_quantile=float(params.get("rank_pos_quantile", 0.95)),
-                rank_neg_quantile=float(params.get("rank_neg_quantile", 0.80)),
-                rank_tau=float(params.get("rank_tau", 0.20)),
-                rank_weight_mode=str(params.get("rank_weight_mode", "return_diff_log_mad")),
-                rank_hard_neg_frac=float(params.get("rank_hard_neg_frac", 0.20)),
-                rank_hard_neg_score_quantile=float(params.get("rank_hard_neg_score_quantile", 0.90)),
-                rank_hard_neg_y_quantile=float(params.get("rank_hard_neg_y_quantile", 0.30)),
-                rank_hard_neg_mode=str(params.get("rank_hard_neg_mode", "score")),
-                rank_hard_neg_warmup_epochs=int(params.get("rank_hard_neg_warmup_epochs", 3)),
-                rank_tail_neg_frac=float(params.get("rank_tail_neg_frac", 0.10)),
-                early_stop_metric=str(params.get("early_stop_metric", "auto")),
-                pairs_per_pos=int(params.get("pairs_per_pos", 10)),
-                dates_per_batch=int(params.get("dates_per_batch", 8)),
-            )
-            train_summary = train_torch_model(
-                model=model,
-                train_data=train_data,
-                valid_data=valid_data,
-                output_dir=output_dir / "models" / model_name,
-                config=ttc,
-            )
+            if config.open_test_from_checkpoint is not None:
+                # Stage-3 test opening: the sealed run never evaluated test, and
+                # sealing is bit-identical on the valid/train side, so the saved
+                # checkpoint IS the model the unsealed run would have selected.
+                # Load it and let the unchanged predict/evaluate code below run.
+                checkpoint_path = Path(config.open_test_from_checkpoint)
+                if not checkpoint_path.exists():
+                    raise FileNotFoundError(
+                        "open_test_from_checkpoint does not exist: "
+                        f"{checkpoint_path}. It must be the state_dict saved by "
+                        "the sealed run (models/<model>/<ClassName>.pt)."
+                    )
+                state_dict = _load_state_dict_safely(
+                    checkpoint_path, _resolve_device(config.torch_device)
+                )
+                model.load_state_dict(state_dict)
+                train_summary = {
+                    "model_family": "torch",
+                    "model_path": str(checkpoint_path),
+                    "opened_from_checkpoint": True,
+                    "trained": False,
+                }
+                print(
+                    f"  [{model_name}] OPEN-TEST: loaded {checkpoint_path} "
+                    f"({len(state_dict)} tensors); training skipped",
+                    flush=True,
+                )
+            else:
+                ttc = TorchTrainConfig(
+                    epochs=int(params["epochs"]),
+                    patience=int(params.get("patience", config.torch_patience)),
+                    batch_size=config.torch_batch_size,
+                    learning_rate=float(params["lr"]),
+                    weight_decay=float(params["wd"]),
+                    device=config.torch_device,
+                    seed=config.seed,
+                    date_col=config.date_col,
+                    enable_compile=bool(params.get("enable_compile", False)),
+                    loss_type=str(params.get("loss_type", "mse")),
+                    # Forward RankNet-specific params (use defaults when absent)
+                    rank_pos_quantile=float(params.get("rank_pos_quantile", 0.95)),
+                    rank_neg_quantile=float(params.get("rank_neg_quantile", 0.80)),
+                    rank_tau=float(params.get("rank_tau", 0.20)),
+                    rank_weight_mode=str(params.get("rank_weight_mode", "return_diff_log_mad")),
+                    rank_hard_neg_frac=float(params.get("rank_hard_neg_frac", 0.20)),
+                    rank_hard_neg_score_quantile=float(params.get("rank_hard_neg_score_quantile", 0.90)),
+                    rank_hard_neg_y_quantile=float(params.get("rank_hard_neg_y_quantile", 0.30)),
+                    rank_hard_neg_mode=str(params.get("rank_hard_neg_mode", "score")),
+                    rank_hard_neg_warmup_epochs=int(params.get("rank_hard_neg_warmup_epochs", 3)),
+                    rank_tail_neg_frac=float(params.get("rank_tail_neg_frac", 0.10)),
+                    early_stop_metric=str(params.get("early_stop_metric", "auto")),
+                    pairs_per_pos=int(params.get("pairs_per_pos", 10)),
+                    dates_per_batch=int(params.get("dates_per_batch", 8)),
+                )
+                train_summary = train_torch_model(
+                    model=model,
+                    train_data=train_data,
+                    valid_data=valid_data,
+                    output_dir=output_dir / "models" / model_name,
+                    config=ttc,
+                )
 
             # Save feature list alongside model for audit reproducibility
             _save_model_features(output_dir, model_name, cols)
@@ -753,12 +1385,18 @@ def _run_torch_models(
                 required_meta_cols=(config.date_col, config.stock_col),
             )
 
-            test_pred_df = generate_predictions(
-                model=model,
-                dataset=test_data,
-                model_name=model_name,
-                config=prediction_config,
-                required_meta_cols=(config.date_col, config.stock_col),
+            test_pred_df = (
+                generate_predictions(
+                    model=model,
+                    dataset=test_data,
+                    model_name=model_name,
+                    config=prediction_config,
+                    required_meta_cols=(config.date_col, config.stock_col),
+                )
+                if test_data is not None
+                else pd.DataFrame(
+                    columns=[config.date_col, config.stock_col, "y_true", "y_pred", "model_name"]
+                )
             )
 
             live_pred_df = generate_predictions(
@@ -870,6 +1508,29 @@ def _evaluate_and_save_split(
     """
     Evaluate one split and save backtest outputs.
     """
+
+    if pred_df is None or pred_df.empty:
+        # Production 7/3 mode has an empty test split — nothing to evaluate.
+        print(
+            f"  [{model_name}] {split_name} split empty "
+            f"(production no-test) — skipping evaluation",
+            flush=True,
+        )
+        return {
+            "metrics": {},
+            "backtest_summary": {
+                "n_periods": 0,
+                "total_return": float("nan"),
+                "annualized_return": float("nan"),
+                "annualized_volatility": float("nan"),
+                "sharpe_ratio": float("nan"),
+                "max_drawdown": float("nan"),
+                "hit_rate": float("nan"),
+                "final_nav": float("nan"),
+                "mean_turnover": float("nan"),
+            },
+            "paths": {},
+        }
 
     eval_result = evaluate_prediction_split(
         pred_df=pred_df,
