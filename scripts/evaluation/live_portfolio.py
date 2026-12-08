@@ -47,6 +47,9 @@ def main() -> None:
     parser.add_argument("--regime-defense-score", type=float, default=None)
     parser.add_argument("--regime-danger-ratio", type=float, default=None)
     parser.add_argument("--regime-recovery-steps", type=int, default=None)
+    parser.add_argument("--timing-csv", type=Path, default=None,
+                        help="optional per-day target equity ratio schedule "
+                             "(src.backtest.timing); off by default")
     parser.add_argument("--dividend-path", type=Path, default=None,
                         help="Optional dividend events parquet (stock_id/record_date/ex_date/pay_date/cash_div_tax/stk_div)")
     parser.add_argument("--models", type=str, default=None,
@@ -97,6 +100,7 @@ def main() -> None:
         regime_recovery_steps=recovery_steps,
         models=models,
         dividend_path=args.dividend_path,
+        timing_csv=args.timing_csv,
     )
     latest = result["daily_account"].iloc[-1]
     print(f"Saved EW10d account through {result['daily_account'].index[-1].date()}: "

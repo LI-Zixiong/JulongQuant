@@ -149,6 +149,10 @@ def _website_ledger_tables(
         result["daily_filtered"].rename("blocked_buys"),
         result["daily_blocked_sells"].rename("blocked_sells"),
         result["daily_returns"].rename("daily_return"), result["daily_nav"],
+        result["daily_target_ratio"].rename("target_ratio"),
+        result["daily_capped_ratio"].rename("capped_ratio"),
+        result["daily_realized_ratio"].rename("realized_ratio"),
+        result["daily_budget_source"].rename("budget_source"),
     ], axis=1).reset_index().rename(columns={"index": "date"})
 
     if trades.empty:
@@ -208,6 +212,7 @@ def build_ledger(
     regime_recovery_steps: int = 3,
     models: tuple[str, ...] = MODELS,
     dividend_path: str | Path | None = None,
+    timing_csv: str | Path | None = None,
 ) -> dict:
     scores = load_live_predictions(exp_dir, smooth_window, start, models=models)
     store = LiveStore()
@@ -228,6 +233,7 @@ def build_ledger(
         regime_defense_score=regime_defense_score,
         regime_danger_ratio=regime_danger_ratio,
         regime_recovery_steps=regime_recovery_steps,
+        timing_csv=str(timing_csv) if timing_csv else None,
     )
     dividends = None
     if dividend_path:
@@ -275,6 +281,11 @@ def build_ledger(
     _atomic_parquet(orders, output_dir / "real_orders_ew5d.parquet")
     _atomic_parquet(scores, output_dir / "real_scores_ew5d.parquet")
     _atomic_json(summary, output_dir / "real_summary_ew5d.json")
+    timing_cols = [c for c in ("target_ratio", "capped_ratio", "realized_ratio",
+                               "budget_source") if c in account.columns]
+    if timing_cols:
+        _atomic_parquet(account[["date", *timing_cols]],
+                        output_dir / "real_timing_ew5d.parquet")
     result["daily_account"] = account.set_index("date")
     result["trade_log"] = trades
     result["order_log"] = orders

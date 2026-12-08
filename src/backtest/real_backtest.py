@@ -116,6 +116,9 @@ class RealBacktestConfig:
     regime_danger_ratio: float = 0.80           # cash_ratio when defence is active
     regime_recovery_steps: int = 3              # days to linearly recover to normal
     cash_ratio_schedule: dict[str, float] | None = None  # {YYYY-MM-DD: budget}, overrides cash_ratio
+    # Timing layer: per-day full target from `src.backtest.timing`. Precedence is
+    # timing > schedule > regime > config; conflicts are counted, never silent.
+    timing_csv: str | None = None
 
     # Position sizing mode
     # Production logic: deploy 80% of pre-trade total assets across Top50,
@@ -840,6 +843,19 @@ def run_real_backtest(
         schedule_by_date = {
             pd.Timestamp(k): float(v) for k, v in config.cash_ratio_schedule.items()
         }
+    timing_by_date: dict[pd.Timestamp, dict[str, Any]] = {}
+    if config.timing_csv:
+        tdf = pd.read_csv(config.timing_csv, parse_dates=["date"])
+        need = {"date", "target_equity_ratio", "decision_reason"}
+        missing_t = need - set(tdf.columns)
+        if missing_t:
+            raise ValueError(f"timing CSV missing columns: {missing_t}")
+        tdf = tdf.sort_values("date").drop_duplicates("date", keep="last")
+        for _, row in tdf.iterrows():
+            timing_by_date[pd.Timestamp(row["date"])] = {
+                "ratio": float(row["target_equity_ratio"]),
+                "reason": str(row.get("decision_reason", "")),
+            }
     if config.regime_csv_path and config.regime_defense_score is not None:
         reg = pd.read_csv(config.regime_csv_path, parse_dates=["date"])
         required_regime_cols = {"date", "bull", "regime_score"}
@@ -986,6 +1002,10 @@ def run_real_backtest(
     blocked_sell_by_date: dict[pd.Timestamp, int] = {}
     turnover_by_date: dict[pd.Timestamp, float] = {}
     cash_ratio_by_date: dict[pd.Timestamp, float] = {}
+    target_ratio_by_date: dict[pd.Timestamp, float] = {}
+    capped_ratio_by_date: dict[pd.Timestamp, float] = {}
+    realized_ratio_by_date: dict[pd.Timestamp, float] = {}
+    budget_source_by_date: dict[pd.Timestamp, str] = {}
     turnover_deferred_by_date: dict[pd.Timestamp, int] = {}
     lot_skipped_by_date: dict[pd.Timestamp, int] = {}
     backfilled_by_date: dict[pd.Timestamp, int] = {}
@@ -1020,8 +1040,20 @@ def run_real_backtest(
         # silently overwrite it; a same-day conflict is counted and the
         # schedule wins.  Missing regime rows keep the previous state.
         budget_source = "config"
-        if schedule_by_date and current_date in schedule_by_date:
+        strategy_target = cash_ratio_current
+        if timing_by_date and current_date in timing_by_date:
+            cash_ratio_current = timing_by_date[current_date]["ratio"]
+            strategy_target = cash_ratio_current
+            budget_source = "timing"
+            if (schedule_by_date and current_date in schedule_by_date) or (
+                regime_active
+                and config.regime_defense_score is not None
+                and current_date in regime_active
+            ):
+                budget_conflict_days += 1
+        if budget_source != "timing" and schedule_by_date and current_date in schedule_by_date:
             cash_ratio_current = float(schedule_by_date[current_date])
+            strategy_target = cash_ratio_current
             budget_source = "schedule"
             if (
                 regime_active
@@ -1487,6 +1519,12 @@ def run_real_backtest(
             if pre_trade_equity > 0 else 0.0
         )
         cash_ratio_by_date[current_date] = cash_ratio_current
+        target_ratio_by_date[current_date] = float(strategy_target)
+        capped_ratio_by_date[current_date] = float(min(max(strategy_target, 0.0), 1.0))
+        realized_ratio_by_date[current_date] = (
+            market_value / equity if equity > 0 else 0.0
+        )
+        budget_source_by_date[current_date] = budget_source
         turnover_deferred_by_date[current_date] = n_turnover_deferred
         lot_skipped_by_date[current_date] = lot_skipped_today
         backfilled_by_date[current_date] = backfilled_today
@@ -1564,6 +1602,16 @@ def run_real_backtest(
     summary["regime_missing_days"] = int(regime_missing_days)
     summary["budget_conflict_days"] = int(budget_conflict_days)
     summary["budget_source_counts"] = {k: int(v) for k, v in budget_source_counts.items()}
+    if realized_ratio_by_date:
+        summary["mean_realized_ratio"] = float(
+            np.mean(list(realized_ratio_by_date.values()))
+        )
+        summary["max_target_realized_gap"] = float(
+            max(
+                abs(realized_ratio_by_date[d] - capped_ratio_by_date[d])
+                for d in realized_ratio_by_date
+            )
+        )
     summary["open_positions_at_end"] = int(len(positions))
 
     trade_log_df = pd.DataFrame(trade_log)
@@ -1593,6 +1641,10 @@ def run_real_backtest(
         "daily_turnover": daily_turnover,
         "daily_turnover_deferred": daily_turnover_deferred,
         "daily_cash_ratio": pd.Series(cash_ratio_by_date).sort_index(),
+        "daily_target_ratio": pd.Series(target_ratio_by_date).sort_index(),
+        "daily_capped_ratio": pd.Series(capped_ratio_by_date).sort_index(),
+        "daily_realized_ratio": pd.Series(realized_ratio_by_date).sort_index(),
+        "daily_budget_source": pd.Series(budget_source_by_date).sort_index(),
         "daily_positions": trade_log_df[trade_log_df["action"] == "BUY"]
         [["signal_date", "stock_id", "lots", "gross", "entry_date",
           "target_exit_date", "bin", "rank_pct", "score"]]

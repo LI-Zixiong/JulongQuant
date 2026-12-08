@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -1053,17 +1054,30 @@ def run_postprocess() -> None:
     py = sys.executable
     dividend_path = V2_ROOT / "dividend_events.parquet"
     dividend_args = ["--dividend-path", str(dividend_path)] if dividend_path.exists() else []
+    # Timing gate stays opt-in: the schedule is generated from store prices and
+    # only consulted when JULONG_TIMING=vol is set for the run.
+    timing_args: list[str] = []
+    if str(os.environ.get("JULONG_TIMING", "")).lower() in {"vol", "1", "on"}:
+        timing_path = V2_ROOT / "timing_vol.csv"
+        try:
+            _subprocess("timing schedule",
+                        [py, "-m", "scripts.evaluation.build_timing", "--out", str(timing_path)])
+            timing_args = ["--timing-csv", str(timing_path)]
+        except Exception as exc:  # noqa: BLE001 - never break the daily chain
+            print(f"  [warn] timing schedule unavailable ({exc}); running without it", flush=True)
     if not dividend_args:
         print("  [warn] dividend_events.parquet missing: ledgers exclude cash dividends", flush=True)
     _subprocess("market regime", [py, "-m", "src.backtest.market_regime"])
     _subprocess("live ledger (JLQ-4-Flash)",
                 [py, "-m", "scripts.evaluation.live_portfolio",
                  "--strategy", "flash",
-                 "--output-dir", str(REPORTS / "strategy_v1" / "jlq4_flash"), *dividend_args])
+                 "--output-dir", str(REPORTS / "strategy_v1" / "jlq4_flash"),
+                 *dividend_args, *timing_args])
     _subprocess("live ledger (JLQ-4-Pro)",
                 [py, "-m", "scripts.evaluation.live_portfolio",
                  "--strategy", "pro",
-                 "--output-dir", str(REPORTS / "strategy_v1" / "jlq4_pro"), *dividend_args])
+                 "--output-dir", str(REPORTS / "strategy_v1" / "jlq4_pro"),
+                 *dividend_args, *timing_args])
     _subprocess("selection checkpoints", [py, "-m", "scripts.dataset.live_predict",
                                          "--checkpoint-only"])
     _subprocess("website assets (dual)",
