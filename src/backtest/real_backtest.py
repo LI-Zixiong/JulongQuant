@@ -855,6 +855,16 @@ def run_real_backtest(
             timing_by_date[pd.Timestamp(row["date"])] = {
                 "ratio": float(row["target_equity_ratio"]),
                 "reason": str(row.get("decision_reason", "")),
+                "signal_asof": (
+                    pd.Timestamp(row["signal_available_at"])
+                    if "signal_available_at" in tdf.columns and pd.notna(row.get("signal_available_at"))
+                    else pd.NaT
+                ),
+                "risk_value": (
+                    float(row["vol_est"])
+                    if "vol_est" in tdf.columns and pd.notna(row.get("vol_est"))
+                    else float("nan")
+                ),
             }
     if config.regime_csv_path and config.regime_defense_score is not None:
         reg = pd.read_csv(config.regime_csv_path, parse_dates=["date"])
@@ -1000,6 +1010,9 @@ def run_real_backtest(
     capital_used_by_date: dict[pd.Timestamp, float] = {}
     filtered_by_date: dict[pd.Timestamp, int] = {}
     blocked_sell_by_date: dict[pd.Timestamp, int] = {}
+    blocked_sell_notional_by_date: dict[pd.Timestamp, float] = {}
+    timing_asof_by_date: dict[pd.Timestamp, Any] = {}
+    timing_risk_by_date: dict[pd.Timestamp, float] = {}
     turnover_by_date: dict[pd.Timestamp, float] = {}
     cash_ratio_by_date: dict[pd.Timestamp, float] = {}
     target_ratio_by_date: dict[pd.Timestamp, float] = {}
@@ -1164,6 +1177,7 @@ def run_real_backtest(
         n_sells = 0
         n_filtered = 0
         n_blocked_sells = 0
+        blocked_notional_today = 0.0
         n_turnover_deferred = 0
         lot_skipped_today = 0
         backfilled_today = 0
@@ -1287,6 +1301,9 @@ def run_real_backtest(
                     if not can_reduce:
                         pos["delayed_exit_days"] = int(pos.get("delayed_exit_days", 0)) + 1
                         n_blocked_sells += 1
+                        blocked_notional_today += abs(float(delta_shares)) * float(
+                            row.get("close") if row is not None else pos.get("last_price", 0.0) or 0.0
+                        )
                     else:
                         sell_slip = config.sell_slippage_bps / 10000.0
                         px = raw_px * (1.0 - sell_slip)
@@ -1359,6 +1376,9 @@ def run_real_backtest(
                 pos["delayed_exit_days"] = int(pos.get("delayed_exit_days", 0)) + 1
                 still_holding.append(pos)
                 n_blocked_sells += 1
+                blocked_notional_today += float(pos["shares"]) * float(
+                    row.get("close") if row is not None else pos.get("last_price", 0.0) or 0.0
+                )
                 continue
 
             sell_open = float(row["close"]) * (1.0 - config.sell_slippage_bps / 10000.0)
@@ -1514,6 +1534,10 @@ def run_real_backtest(
         capital_used_by_date[current_date] = capital_used_today
         filtered_by_date[current_date] = n_filtered
         blocked_sell_by_date[current_date] = n_blocked_sells
+        blocked_sell_notional_by_date[current_date] = blocked_notional_today
+        _tim = timing_by_date.get(current_date) if timing_by_date else None
+        timing_asof_by_date[current_date] = _tim["signal_asof"] if _tim else pd.NaT
+        timing_risk_by_date[current_date] = _tim["risk_value"] if _tim else float("nan")
         turnover_by_date[current_date] = (
             (gross_buy_today + gross_sell_today) / (2.0 * pre_trade_equity)
             if pre_trade_equity > 0 else 0.0
@@ -1557,6 +1581,12 @@ def run_real_backtest(
     daily_filtered.name = "filtered_buys"
     daily_blocked_sells = pd.Series(blocked_sell_by_date).sort_index()
     daily_blocked_sells.name = "blocked_sells"
+    daily_blocked_notional = pd.Series(blocked_sell_notional_by_date).sort_index()
+    daily_blocked_notional.name = "blocked_sell_notional"
+    daily_timing_asof = pd.Series(timing_asof_by_date).sort_index()
+    daily_timing_asof.name = "timing_signal_asof"
+    daily_timing_risk = pd.Series(timing_risk_by_date).sort_index()
+    daily_timing_risk.name = "timing_risk_value"
     daily_turnover = pd.Series(turnover_by_date).sort_index()
     daily_turnover.name = "turnover"
     daily_turnover_deferred = pd.Series(turnover_deferred_by_date).sort_index()
@@ -1584,6 +1614,7 @@ def run_real_backtest(
     summary["total_filtered"] = int(daily_filtered.sum())
     summary["mean_blocked_sells"] = float(daily_blocked_sells.mean())
     summary["total_blocked_sells"] = int(daily_blocked_sells.sum())
+    summary["total_blocked_sell_notional"] = float(daily_blocked_notional.sum())
     summary["mean_turnover"] = float(daily_turnover.mean())
     summary["max_turnover"] = float(daily_turnover.max())
     summary["mean_turnover_deferred"] = float(daily_turnover_deferred.mean())
@@ -1638,6 +1669,9 @@ def run_real_backtest(
         "daily_capital_used": daily_capital_used,
         "daily_filtered": daily_filtered,
         "daily_blocked_sells": daily_blocked_sells,
+        "daily_blocked_sell_notional": daily_blocked_notional,
+        "daily_timing_signal_asof": daily_timing_asof,
+        "daily_timing_risk_value": daily_timing_risk,
         "daily_turnover": daily_turnover,
         "daily_turnover_deferred": daily_turnover_deferred,
         "daily_cash_ratio": pd.Series(cash_ratio_by_date).sort_index(),

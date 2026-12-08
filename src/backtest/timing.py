@@ -32,6 +32,7 @@ class VolTimingConfig:
     quantile: float = 0.85
     cadence: int = 5
     min_periods: int = 120
+    mode: str = "ladder"  # "ladder" (two-step) or "continuous" (size scaled by vol)
 
     def __post_init__(self) -> None:
         if not 0.0 < self.defense_ratio <= self.base_ratio <= 1.0:
@@ -43,6 +44,8 @@ class VolTimingConfig:
             raise ValueError(f"cadence must be >= 1, got {self.cadence}")
         if not 0.5 <= self.quantile <= 1.0:
             raise ValueError(f"quantile must be in [0.5, 1.0], got {self.quantile}")
+        if self.mode not in {"ladder", "continuous"}:
+            raise ValueError(f"mode must be ladder|continuous, got {self.mode!r}")
 
 
 def index_returns_from_prices(prices: pd.DataFrame, *, time_col: str = "time", close_col: str = "close") -> pd.Series:
@@ -76,6 +79,11 @@ def build_vol_timing(
         lambda window: float((window[:-1] <= window[-1]).mean()) if len(window) > 1 else np.nan,
         raw=True,
     )
+    # Reference vol: the level that historically sat at ``quantile``.  Using the
+    # same trailing window keeps the continuous rule causal.
+    vol_ref = vol.rolling(config.quantile_window, min_periods=config.min_periods).quantile(
+        config.quantile
+    )
     if decision_dates is None:
         decision_dates = vol.index
     decision_dates = pd.DatetimeIndex(sorted(pd.to_datetime(decision_dates)))
@@ -89,17 +97,28 @@ def build_vol_timing(
         if not np.isfinite(p):
             continue
         triggered = bool(p > config.quantile)
+        vol_today = float(vol.loc[day])
+        ref = vol_ref.loc[day]
+        if triggered and config.mode == "continuous" and np.isfinite(ref) and ref > 0 and vol_today > 0:
+            ratio = max(config.defense_ratio, config.base_ratio * min(1.0, float(ref) / vol_today))
+            reason = f"vol20 {vol_today:.3f} > ref {float(ref):.3f}, scaled {config.base_ratio:.2f}->{ratio:.3f}"
+        elif triggered:
+            ratio = config.defense_ratio
+            reason = f"vol20 pct {p:.3f} > {config.quantile:.2f}"
+        else:
+            ratio = config.base_ratio
+            reason = f"vol20 pct {p:.3f} <= {config.quantile:.2f}"
         rows.append(
             {
                 "decision_date": day,
                 "effective_from": day,
                 "signal_available_at": day,
                 "vol_pct": float(p),
-                "target_equity_ratio": config.defense_ratio if triggered else config.base_ratio,
-                "decision_reason": (
-                    f"vol20 pct {p:.3f} > {config.quantile:.2f}" if triggered
-                    else f"vol20 pct {p:.3f} <= {config.quantile:.2f}"
-                ),
+                "vol_est": vol_today,
+                "vol_ref": float(ref) if np.isfinite(ref) else np.nan,
+                "target_equity_ratio": ratio,
+                "mode": config.mode,
+                "decision_reason": reason,
             }
         )
     out = pd.DataFrame(rows)
@@ -116,7 +135,17 @@ def expand_to_daily(timing: pd.DataFrame, trading_dates: pd.DatetimeIndex) -> pd
     dates = pd.DatetimeIndex(sorted(pd.to_datetime(trading_dates)))
     merged = pd.merge_asof(
         pd.DataFrame({"date": dates}),
-        frame[["effective_from", "target_equity_ratio", "decision_reason", "decision_date"]],
+        frame[
+            [
+                "effective_from",
+                "target_equity_ratio",
+                "decision_reason",
+                "decision_date",
+                "signal_available_at",
+                "vol_est",
+                "vol_pct",
+            ]
+        ],
         left_on="date",
         right_on="effective_from",
         direction="backward",
@@ -154,9 +183,10 @@ if __name__ == "__main__":
     parser.add_argument("--defense", type=float, default=0.78)
     parser.add_argument("--quantile", type=float, default=0.85)
     parser.add_argument("--cadence", type=int, default=5)
+    parser.add_argument("--mode", default="ladder")
     args = parser.parse_args()
     cfg = VolTimingConfig(base_ratio=args.base, defense_ratio=args.defense,
-                          quantile=args.quantile, cadence=args.cadence)
+                          quantile=args.quantile, cadence=args.cadence, mode=args.mode)
     d = write_timing_csv(args.prices, args.out, cfg)
     print(f"rows={len(d)} dates={d.date.min().date()}..{d.date.max().date()} "
           f"defense={int((d.target_equity_ratio < cfg.base_ratio).sum())}")
