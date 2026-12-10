@@ -93,6 +93,43 @@ def load_live_predictions(
     return smoothed[smoothed["time"] >= start].sort_values(["time", "rank"]).reset_index(drop=True)
 
 
+def apply_price_veto(
+    scores: pd.DataFrame, veto_path: Path | str, quantile: float = 0.10,
+    smooth_window: int = 10,
+) -> pd.DataFrame:
+    """把价量排名最差的 ``quantile`` 从候选里剔除（改为最低分，不删行）。
+
+    语义是"淘汰"而不是"删除"：被否决的股票仍留在 scores 里参与持仓管理，
+    但分数被压到最低，因此不会再被选入 Top-N；已有持仓会在下一次调仓时被换出。
+    """
+    path = Path(veto_path)
+    if not path.exists():
+        raise FileNotFoundError(f"veto prediction file not found: {path}")
+    veto = pd.read_parquet(path, columns=["time", "stock_id", "y_pred"]).copy()
+    veto["time"] = pd.to_datetime(veto["time"])
+    veto["stock_id"] = veto["stock_id"].astype(str).str.zfill(6)
+    veto = veto.drop_duplicates(["time", "stock_id"], keep="last")
+    veto = veto.sort_values(["stock_id", "time"])
+    if smooth_window > 1:
+        veto["y_pred"] = veto.groupby("stock_id")["y_pred"].transform(
+            lambda x: x.rolling(smooth_window, min_periods=1).mean()
+        )
+    merged = scores.merge(
+        veto[["time", "stock_id", "y_pred"]].rename(columns={"y_pred": "_veto_score"}),
+        on=["time", "stock_id"], how="left",
+    )
+    merged["_veto_rank"] = merged.groupby("time")["_veto_score"].rank(pct=True)
+    blocked = merged["_veto_rank"] <= float(quantile)
+    merged.loc[blocked, "ew_score"] = -1.0
+    merged["rank"] = merged.groupby("time")["ew_score"].rank(method="first", ascending=False)
+    print(
+        f"  [veto] price-volume bottom {quantile:.0%} blocked: "
+        f"{int(blocked.sum()):,} stock-days ({blocked.mean():.1%})",
+        flush=True,
+    )
+    return merged.drop(columns=["_veto_score", "_veto_rank"])
+
+
 def load_prices(path: Path, start: pd.Timestamp, store: LiveStore | None = None) -> pd.DataFrame:
     if store is not None and store.exists():
         prices = store.read("base_panel", start=start)
@@ -213,10 +250,19 @@ def build_ledger(
     models: tuple[str, ...] = MODELS,
     dividend_path: str | Path | None = None,
     timing_csv: str | Path | None = None,
+    veto_path: str | Path | None = None,
+    veto_quantile: float = 0.10,
+    end: pd.Timestamp | None = None,
 ) -> dict:
     scores = load_live_predictions(exp_dir, smooth_window, start, models=models)
+    if veto_path:
+        scores = apply_price_veto(scores, veto_path, veto_quantile, smooth_window)
+    if end is not None:
+        scores = scores[scores["time"] <= end].copy()
     store = LiveStore()
     prices = load_prices(price_path, start, store=store)
+    if end is not None:
+        prices = prices[prices["time"] <= end].copy()
     config = RealBacktestConfig(
         capital=capital, max_stocks=top_n, pred_col="ew_score",
         position_sizing="budget", cash_ratio=cash_ratio,

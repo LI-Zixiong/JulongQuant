@@ -539,6 +539,8 @@ def _build_buy_targets(
     price_cols: set[str],
     cash_ratio_override: float | None = None,
     industry_map: dict[str, str] | None = None,
+    carry_ids: dict[pd.Timestamp, set[str]] | None = None,
+    hold_only: set[pd.Timestamp] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], int]:
     """
     Build today's buy targets from signal predictions (before selling).
@@ -583,6 +585,22 @@ def _build_buy_targets(
         is_held: dict[str, bool] = {}
         n_survivors = 0
 
+        _hold_day = hold_only is not None and current_date in hold_only
+        if _hold_day:
+            carried = sorted(held_set)
+        elif carry_ids:
+            carried = [str(s_) for s_ in carry_ids.get(current_date, set()) if str(s_) in held_set]
+        else:
+            carried = []
+        if carried:
+            score_by_id = ranked.set_index(stock_col)[config.pred_col]
+            carried = [s_ for s_ in sorted(carried, key=lambda x: float(score_by_id.get(x, -np.inf)),
+                                           reverse=True) if s_ in score_by_id.index]
+            for sid in carried[: config.max_stocks]:
+                target_ids.append(sid)
+                is_held[sid] = True
+                n_survivors += 1
+
         if config.buffer_exit_n > config.max_stocks:
             survivor_df = ranked[
                 ranked[stock_col].isin(held_set)
@@ -601,12 +619,13 @@ def _build_buy_targets(
                 n_survivors += 1
 
         # Fill remaining slots from Top entries (not already held survivors)
-        active_buffer = config.buffer_exit_n > config.max_stocks
+        _hold_only = hold_only is not None and current_date in hold_only
+        active_buffer = config.buffer_exit_n > config.max_stocks and not _hold_only
         max_tg = (config.max_stocks
                   if not active_buffer or config.buffer_mode == "fixed"
                   else config.max_stocks * 3)
         slots = max_tg - len(target_ids)
-        if slots > 0:
+        if slots > 0 and not _hold_only:
             for _, pred_row in ranked.iterrows():
                 sid = str(pred_row[stock_col])
                 if sid in set(target_ids):
@@ -807,6 +826,13 @@ def _build_buy_targets(
                     "signal_date": signal_date, "target_exit_date": target_exit_date,
                 }
 
+    if hold_only is not None and current_date in hold_only:
+        held_shares = {str(pos["stock_id"]): int(pos["shares"]) for pos in positions}
+        for sid, plan in buy_targets.items():
+            if sid in held_shares:
+                plan["shares"] = held_shares[sid]
+                plan["lots"] = 0
+                plan["hold_over"] = True
     return buy_targets, n_filtered, n_lot_skipped, n_backfilled
 
 
@@ -821,6 +847,8 @@ def run_real_backtest(
     _price_cols: set[str] | None = None,
     industry_map: dict[str, str] | None = None,
     dividends: pd.DataFrame | None = None,
+    carry_ids: dict[pd.Timestamp, set[str]] | None = None,
+    hold_only: set[pd.Timestamp] | None = None,
 ) -> dict[str, Any]:
     """
     Account-based real backtest: T signal → T close buy → T+1 close sell.
@@ -1042,6 +1070,12 @@ def run_real_backtest(
 
     last_entry_date = max(entry_signals) if entry_signals else None
 
+    def _next_rebalance(day):
+        for d in price_dates[date_to_idx[day] + 1:]:
+            if hold_only is None or d not in hold_only:
+                return d
+        return pd.NaT
+
     for current_date in price_dates[first_entry_idx:]:
         # Stop early: no more signals and no open positions
         if last_entry_date is not None and current_date > last_entry_date and len(positions) == 0:
@@ -1189,7 +1223,7 @@ def run_real_backtest(
         buy_targets, n_filtered_today, lot_skipped_today, backfilled_today = _build_buy_targets(
             current_date, entry_signals, today_px, positions, cash,
             config, stock_col, price_cols, cash_ratio_override=cash_ratio_current,
-            industry_map=industry_map,
+            industry_map=industry_map, carry_ids=carry_ids, hold_only=hold_only,
         )
         n_filtered += n_filtered_today
 
@@ -1216,6 +1250,10 @@ def run_real_backtest(
         for pos in sorted(positions, key=_holding_priority):
             sid = pos["stock_id"]
             target_exit = pos["target_exit_date"]
+            if hold_only is not None and current_date in hold_only:
+                if pd.isna(target_exit) or current_date >= target_exit:
+                    target_exit = _next_rebalance(current_date)
+                    pos["target_exit_date"] = target_exit
             due_to_sell = pd.notna(target_exit) and current_date >= target_exit
             row = today_px.get(sid)
 

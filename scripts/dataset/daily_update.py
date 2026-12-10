@@ -725,7 +725,7 @@ def run_downstream_refresh(
             factor_df=factor_df,
             smooth_window=10,
             top_n=50,
-            tags=("dlin_new79", "dlin_old79", "gdcn", "cv_ridge"),
+            tags=("dlin_price52", "dlin_micro12", "cv_ridge", "gdcn"),
             predict_from=predict_from,
         )
         generate_live_predictions_v2(
@@ -733,7 +733,7 @@ def run_downstream_refresh(
             factor_df=factor_df,
             smooth_window=10,
             top_n=50,
-            tags=("lgbm_f0",),
+            tags=("lgbm_new",),
             predict_from=predict_from,
             skip_checkpoint=True,
         )
@@ -947,7 +947,7 @@ def update_live_store_v2(
             factor_df=factor_df,
             smooth_window=10,
             top_n=50,
-            tags=("dlin_new79", "dlin_old79", "gdcn", "cv_ridge"),
+            tags=("dlin_price52", "dlin_micro12", "cv_ridge", "gdcn"),
             predict_from=predict_from,
         )
         # The four-model experiment ledger also needs LGBM F1 live predictions.
@@ -958,7 +958,7 @@ def update_live_store_v2(
             factor_df=factor_df,
             smooth_window=10,
             top_n=50,
-            tags=("lgbm_f0",),
+            tags=("lgbm_new",),
             predict_from=predict_from,
             skip_checkpoint=True,
         )
@@ -1084,6 +1084,8 @@ def run_postprocess() -> None:
                 [py, "-m", "website.convert_data", "--dual"])
     _subprocess("account monitor",
                 [py, "-m", "scripts.evaluation.account_monitor"])
+    _subprocess("risk snapshot",
+                [py, "-m", "scripts.evaluation.risk_snapshot"])
 
 
 def main(argv: Sequence[str] | None = None) -> dict[str, object] | None:

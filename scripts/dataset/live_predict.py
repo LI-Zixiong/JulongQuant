@@ -24,6 +24,7 @@ import pandas as pd
 import torch
 
 from src.config.paths import PRODUCTION_EXP_DIR
+from src.config.strategy_config import load_strategy
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -83,7 +84,39 @@ MODEL_SPECS: dict[str, dict[str, object]] = {
         "features": "ridge_manifest",
         "industry_mapping": None,
     },
+    # JLQ-4.1 新增：语义分族 DLinear（价量52 / 微结构12）与调优后的新 LGBM。
+    # 权重文件放在 models/dlinear/<subdir>/ 下，避免与 new79/old79 混淆。
+    "dlin_price52": {
+        "kind": "dlinear",
+        "subdir": "price52",
+        "checkpoint": "DLinearPanelRegressor_best_composite.pt",
+        "features": "features_file",
+        "industry_mapping": "industry_mapping.json",
+    },
+    "dlin_micro12": {
+        "kind": "dlinear",
+        "subdir": "micro12",
+        "seq_len": 10,
+        "checkpoint": "DLinearPanelRegressor_best_composite.pt",
+        "features": "features_file",
+        "industry_mapping": "industry_mapping.json",
+    },
+    "lgbm_new": {
+        "kind": "lightgbm",
+        "checkpoint": "LightGBMReturnRegressor_best300.txt",
+        "features": "shared101",
+        "industry_mapping": "lightgbm_contract_R4.json",
+        "contract": "lightgbm_contract_R4.json",
+    },
 }
+
+
+def _model_dir(exp_dir: Path, spec: dict[str, object]) -> Path:
+    kind = str(spec["kind"])
+    base = "gated_dwtcn" if kind == "gdcn" else kind
+    sub = spec.get("subdir")
+    path = exp_dir / "models" / base
+    return path / str(sub) if sub else path
 
 
 def resolve_features(exp_dir: Path, spec: dict[str, object]) -> tuple[str, ...]:
@@ -101,6 +134,9 @@ def resolve_features(exp_dir: Path, spec: dict[str, object]) -> tuple[str, ...]:
         path = exp_dir / "models" / "ridge" / "cv_ridge_weights.json"
         payload = json.loads(path.read_text(encoding="utf-8"))
         return tuple(payload["features"])
+    if source == "features_file":
+        path = _model_dir(exp_dir, spec) / "model_features_dlinear.json"
+        return tuple(json.loads(path.read_text(encoding="utf-8")))
     if source == "lgbm_contract":
         path = exp_dir / "models" / "lightgbm" / "lightgbm_contract.json"
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -114,14 +150,15 @@ def load_industry_mapping(
     rel = MODEL_SPECS[tag]["industry_mapping"]
     if rel is None:
         return 0, 0, {}
-    if str(MODEL_SPECS[tag]["kind"]) == "lightgbm":
-        path = exp_dir / "models" / "lightgbm" / str(rel)
+    spec = MODEL_SPECS[tag]
+    if str(spec["kind"]) == "lightgbm":
+        path = _model_dir(exp_dir, spec) / str(rel)
         payload = json.loads(path.read_text(encoding="utf-8"))
         code_to_id = {
             int(code): int(i) for code, i in payload["industry_mapping"].items()
         }
         return len(code_to_id) + 1, 0, code_to_id
-    path = exp_dir / "models" / "dlinear" / str(rel)
+    path = _model_dir(exp_dir, spec) / str(rel)
     payload = json.loads(path.read_text(encoding="utf-8"))
     code_to_id = {int(code): int(i) for i, code in payload["id_to_code"].items()}
     return int(payload["n_industries"]), int(payload["ind_rank"]), code_to_id
@@ -130,10 +167,11 @@ def load_industry_mapping(
 def _build_model(exp_dir: Path, tag: str, n_features: int, n_industries: int,
                  ind_rank: int):
     spec = MODEL_SPECS[tag]
+    seq_len = int(spec.get("seq_len", SEQ_LEN))
     kind = str(spec["kind"])
     if kind == "lightgbm":
         import lightgbm as lgb
-        ckpt = exp_dir / "models" / "lightgbm" / str(spec["checkpoint"])
+        ckpt = _model_dir(exp_dir, spec) / str(spec["checkpoint"])
         if not ckpt.exists():
             raise FileNotFoundError(f"Checkpoint not found: {ckpt}")
         return lgb.Booster(model_file=str(ckpt))
@@ -141,19 +179,19 @@ def _build_model(exp_dir: Path, tag: str, n_features: int, n_industries: int,
     if kind == "dlinear":
         from src.models.dlinear import DLinearConfig, build_dlinear_model
         model = build_dlinear_model(DLinearConfig(
-            n_features=n_features, seq_len=SEQ_LEN,
+            n_features=n_features, seq_len=seq_len,
             moving_avg_kernel=25, dropout=0.1,
             n_industries=n_industries, ind_rank=ind_rank,
         ))
     elif kind == "gdcn":
         from src.models.gated_dwtcn import GatedDWTcnConfig, build_gated_dwtcn
         model = build_gated_dwtcn(GatedDWTcnConfig(
-            n_features=n_features, seq_len=SEQ_LEN, kernel_size=3,
+            n_features=n_features, seq_len=seq_len, kernel_size=3,
             dilations=(1, 2, 4), hidden_dim=32, gate_rank=20, dropout=0.1,
         ))
     else:
         raise ValueError(f"Unknown model kind: {kind}")
-    ckpt = exp_dir / "models" / model_dir / str(spec["checkpoint"])
+    ckpt = _model_dir(exp_dir, spec) / str(spec["checkpoint"])
     if not ckpt.exists():
         raise FileNotFoundError(f"Checkpoint not found: {ckpt}")
     model.load_state_dict(
@@ -205,7 +243,7 @@ def _predict_missing_dates(
 
     if str(spec["kind"]) == "lightgbm":
         import lightgbm as lgb
-        contract_path = exp_dir / "models" / "lightgbm" / "lightgbm_contract.json"
+        contract_path = _model_dir(exp_dir, spec) / str(spec.get("contract", "lightgbm_contract.json"))
         contract = json.loads(contract_path.read_text(encoding="utf-8"))
         best_n = int(contract["best_n"])
         all_preds = []
@@ -235,7 +273,8 @@ def _predict_missing_dates(
         hist_start = d - pd.Timedelta(days=60)
         hist_df = hist[(hist["time"] >= hist_start) & (hist["time"] <= d)].copy()
         hist_df["_is_target"] = hist_df["time"] == d
-        hist_df = hist_df.groupby(cfg.stock_col, sort=False).tail(SEQ_LEN).copy()
+        seq_len = int(MODEL_SPECS[tag].get("seq_len", SEQ_LEN))
+        hist_df = hist_df.groupby(cfg.stock_col, sort=False).tail(seq_len).copy()
         hist_df["_live_endpoint"] = hist_df["_is_target"]
         _apply_feature_signs(hist_df, tag, cfg)
         if code_to_id and "industry_sw" in hist_df.columns:
@@ -248,7 +287,7 @@ def _predict_missing_dates(
             target_col=cfg.target_col,
             date_col=cfg.date_col,
             stock_col=cfg.stock_col,
-            seq_len=SEQ_LEN,
+            seq_len=seq_len,
             meta_cols=builder_meta,
         )
         live_data = builder.build_sequence_dataset(
@@ -444,10 +483,32 @@ def export_live_selection_checkpoint_v2(
     return output
 
 
-CHECKPOINT_ACCOUNTS: dict[str, tuple[str, ...]] = {
-    "flash": ("cv_ridge", "gdcn"),
-    "pro": ("dlin_new79", "dlin_old79", "gdcn", "lgbm_f0"),
-}
+_ACCOUNT_LABELS = {"JLQ-4.1-Flash": "flash", "JLQ-4.1-Pro": "pro"}
+
+
+def checkpoint_accounts() -> dict[str, tuple[str, ...]]:
+    """Account label -> model tags, taken from the strategy config.
+
+    The tags must not be hardcoded: when an account's legs change, a stale list
+    keeps publishing a checkpoint whose inner join silently stops at an older
+    date (the failure mode that made the Pro checkpoint lag one day).
+    """
+    cfg = load_strategy()
+    resolved: dict[str, tuple[str, ...]] = {}
+    for name, spec in cfg.get("accounts", {}).items():
+        label = _ACCOUNT_LABELS.get(name, name.lower().split("-")[-1])
+        tags = tuple(spec.get("models", ()))
+        if not tags:
+            raise ValueError(f"account {name!r} has no models in the strategy config")
+        unknown = [t for t in tags if t not in MODEL_SPECS]
+        if unknown:
+            raise KeyError(
+                f"account {name!r} references models missing from MODEL_SPECS: {unknown}"
+            )
+        resolved[label] = tags
+    if not resolved:
+        raise ValueError("strategy config defines no accounts")
+    return resolved
 
 
 def write_account_checkpoints(
@@ -456,7 +517,7 @@ def write_account_checkpoints(
     top_n: int = 50,
 ) -> None:
     """Publish one top-N selection file per live account."""
-    for label, tags in CHECKPOINT_ACCOUNTS.items():
+    for label, tags in checkpoint_accounts().items():
         export_live_selection_checkpoint_v2(
             exp_dir=exp_dir,
             smooth_window=smooth_window,

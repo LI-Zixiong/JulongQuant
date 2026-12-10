@@ -17,6 +17,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 
 from src.backtest.live_account import build_ledger
+from src.config.strategy_config import account as cfg_account, load_strategy
 
 
 def main() -> None:
@@ -27,7 +28,8 @@ def main() -> None:
     parser.add_argument("--smooth-window", type=int, default=10)
     parser.add_argument("--exp-dir", type=Path, default=PRODUCTION_EXP_DIR)
     parser.add_argument("--price-path", type=Path, default=LEGACY_UNIFIED_DAILY)
-    parser.add_argument("--output-dir", type=Path, default=EVIDENCE)
+    parser.add_argument("--output-dir", type=Path, default=None,
+                        help="defaults to the account output_dir in configs/strategy.json")
     parser.add_argument("--commission-rate", type=float, default=0.0003)
     parser.add_argument("--min-commission", type=float, default=5.0)
     parser.add_argument("--stamp-tax-rate", type=float, default=0.0005)
@@ -52,21 +54,38 @@ def main() -> None:
                              "(src.backtest.timing); off by default")
     parser.add_argument("--dividend-path", type=Path, default=None,
                         help="Optional dividend events parquet (stock_id/record_date/ex_date/pay_date/cash_div_tax/stk_div)")
+    parser.add_argument("--veto-quantile", type=float, default=0.10,
+                        help="price-volume veto: drop the worst q of the ranking")
     parser.add_argument("--models", type=str, default=None,
                         choices=("trio", "quad"),
                         help="trio=Flash legs (Cv+GDCN); quad=Pro four models")
     args = parser.parse_args()
 
-    # Strategy presets
+    # Strategy presets (fallback when configs/strategy.json is absent)
     # 2026-12-04: production trio swapped to Cv37 Ridge + GDCN (the old
     # new79/old79 DLinear pair is retired; it stays on disk for reference).
     # 2026-12-05: two live accounts only.
     #   JLQ-4-Flash = Cv37 Ridge + GDCN            (buf50)
     #   JLQ-4-Pro   = DLinear new79/old79 + GDCN + LGBM (buf120, four models)
+    # 2026-12-09 (JLQ-4.1): new79/old79 retired from development.  Both
+    # accounts now carry the same price-volume veto overlay (bottom 10% of
+    # the price-volume ranking is excluded, refilled from ranks 51-200).
     FLASH = ("cv_ridge", "gdcn")
-    PRO = ("dlin_new79", "dlin_old79", "gdcn", "lgbm_f0")
+    PRO = ("lgbm_new", "dlin_micro12", "cv_ridge", "gdcn")
+    VETO_PATH = args.exp_dir / "predictions_live_dlin_price52.parquet"
+    cfg = load_strategy()
+    acc = cfg_account(cfg, "JLQ-4.1-Pro" if args.strategy == "pro" else "JLQ-4.1-Flash")
+    cfg_models = tuple(acc.get("models", ()))
+    if cfg_models:
+        FLASH = PRO = cfg_models
+        if args.strategy == "pro":
+            PRO = cfg_models
+        else:
+            FLASH = cfg_models
+    cfg_veto = cfg.get("veto", {})
+    cfg_timing = cfg.get("timing", {})
     if args.strategy == "pro":
-        buffer_exit_n = args.buffer_exit_n or 120
+        buffer_exit_n = args.buffer_exit_n or int(acc.get("buffer_exit_n", 120))
         buffer_mode = args.buffer_mode or "fixed"
         tier1_only = bool(args.tier1_only)
         defence_score = args.regime_defense_score  # None = disabled
@@ -74,7 +93,7 @@ def main() -> None:
         recovery_steps = args.regime_recovery_steps or 3
         models = PRO
     else:  # flash
-        buffer_exit_n = args.buffer_exit_n or 50
+        buffer_exit_n = args.buffer_exit_n or int(acc.get("buffer_exit_n", 50))
         buffer_mode = args.buffer_mode or "fixed"
         tier1_only = bool(args.tier1_only)
         defence_score = args.regime_defense_score  # None = disabled
@@ -86,8 +105,10 @@ def main() -> None:
     elif args.models == "quad":
         models = PRO
 
+    out_dir = args.output_dir or Path(acc.get("output_dir", str(EVIDENCE)))
+
     result = build_ledger(
-        args.exp_dir, args.price_path, args.output_dir, pd.Timestamp(args.start),
+        args.exp_dir, args.price_path, out_dir, pd.Timestamp(args.start),
         args.capital, args.top_n, args.smooth_window, args.commission_rate,
         args.min_commission, args.stamp_tax_rate,
         tuple(args.buy_slippage_bps), args.sell_slippage_bps, args.cash_ratio,
@@ -99,8 +120,10 @@ def main() -> None:
         regime_danger_ratio=danger_ratio,
         regime_recovery_steps=recovery_steps,
         models=models,
-        dividend_path=args.dividend_path,
-        timing_csv=args.timing_csv,
+        dividend_path=args.dividend_path or cfg.get("dividend_path"),
+        timing_csv=args.timing_csv or acc.get("timing_csv") or cfg_timing.get("csv"),
+        veto_path=(VETO_PATH if VETO_PATH.exists() else None) if (args.veto_quantile and cfg_veto.get("enabled", True)) else None,
+        veto_quantile=args.veto_quantile or float(cfg_veto.get("quantile", 0.10)),
     )
     latest = result["daily_account"].iloc[-1]
     print(f"Saved EW10d account through {result['daily_account'].index[-1].date()}: "
