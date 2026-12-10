@@ -42,8 +42,13 @@ def _atomic_json(value: dict, path: Path) -> None:
 def load_live_predictions(
     exp_dir: Path, smooth_window: int, start: pd.Timestamp,
     models: tuple[str, ...] = MODELS,
+    leg_weights: dict[str, float] | None = None,
 ) -> pd.DataFrame:
-    """Load frozen model predictions, smooth, rank, and compute EW score."""
+    """Load frozen model predictions, smooth, rank, and compute the leg score.
+
+    leg_weights: optional per-model weights over the rank space.  Missing models
+    default to equal share; weights are renormalised over ``models``.
+    """
     merged = None
     date_sets: dict[str, set[pd.Timestamp]] = {}
     for model in models:
@@ -88,9 +93,29 @@ def load_live_predictions(
     for model in models:
         smoothed[f"{model}_rank"] = smoothed.groupby("time")[model].rank(pct=True)
     rank_cols = [f"{m}_rank" for m in models]
-    smoothed["ew_score"] = smoothed[rank_cols].mean(axis=1)
+    if leg_weights:
+        w_dbg = {m: float(leg_weights.get(m, 1.0)) for m in models}
+        tot = sum(v for v in w_dbg.values() if v > 0) or 1.0
+        print("  [weights] " + "  ".join(f"{m}={w_dbg[m] / tot:.3f}" for m in models), flush=True)
+    smoothed = _combine_leg_score(smoothed, models, leg_weights)
     smoothed["rank"] = smoothed.groupby("time")["ew_score"].rank(method="first", ascending=False)
     return smoothed[smoothed["time"] >= start].sort_values(["time", "rank"]).reset_index(drop=True)
+
+
+def _combine_leg_score(df: pd.DataFrame, models: tuple[str, ...],
+                       leg_weights: dict[str, float] | None) -> pd.DataFrame:
+    """Combine per-leg rank columns into ``ew_score`` (weighted or equal)."""
+    out = df.copy()
+    if leg_weights:
+        raw = {m: float(leg_weights.get(m, 1.0)) for m in models}
+        total = sum(v for v in raw.values() if v > 0)
+        if total <= 0:
+            raise ValueError(f"leg_weights must contain a positive weight, got {leg_weights}")
+        w = {m: (v / total if v > 0 else 0.0) for m, v in raw.items()}
+        out["ew_score"] = sum(out[f"{m}_rank"] * w[m] for m in models)
+    else:
+        out["ew_score"] = out[[f"{m}_rank" for m in models]].mean(axis=1)
+    return out
 
 
 def apply_price_veto(
@@ -243,6 +268,7 @@ def build_ledger(
     buffer_exit_n: int = 50,
     buffer_mode: str = "fixed",
     tier1_only: bool = False,
+    leg_weights: dict[str, float] | None = None,
     regime_csv_path: str = "",
     regime_defense_score: float | None = None,
     regime_danger_ratio: float = 0.80,
@@ -254,7 +280,8 @@ def build_ledger(
     veto_quantile: float = 0.10,
     end: pd.Timestamp | None = None,
 ) -> dict:
-    scores = load_live_predictions(exp_dir, smooth_window, start, models=models)
+    scores = load_live_predictions(exp_dir, smooth_window, start, models=models,
+                                   leg_weights=leg_weights)
     if veto_path:
         scores = apply_price_veto(scores, veto_path, veto_quantile, smooth_window)
     if end is not None:

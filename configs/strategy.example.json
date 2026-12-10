@@ -1,54 +1,103 @@
 {
-  "version": "4.1",
-  "as_of": "2026-12-09",
-  "exp_dir": "dataset/output/experiment_888",
-  "start": "2026-07-20",
-  "capital": 200000.0,
-  "top_n": 50,
-  "smooth_window": 10,
-  "dividend_path": "dataset/processed/v2/dividend_events.parquet",
-  "costs": {
-    "commission_rate": 0.0001,
-    "min_commission": 5.0,
-    "stamp_tax_rate": 0.0005,
-    "buy_slippage_bps": [0.0, 0.0, 0.0],
-    "sell_slippage_bps": 0.0,
-    "cash_ratio": 0.98
+ "version": "4.1",
+ "as_of": "2026-12-09",
+ "exp_dir": "dataset/output/experiment_888",
+ "start": "2026-07-20",
+ "capital": 200000.0,
+ "top_n": 50,
+ "smooth_window": 10,
+ "dividend_path": "dataset/processed/v2/dividend_events.parquet",
+ "costs": {
+  "commission_rate": 0.0001,
+  "min_commission": 5.0,
+  "stamp_tax_rate": 0.0005,
+  "buy_slippage_bps": [
+   0.0,
+   0.0,
+   0.0
+  ],
+  "sell_slippage_bps": 0.0,
+  "cash_ratio": 0.98
+ },
+ "veto": {
+  "enabled": true,
+  "path": "predictions_live_dlin_price52.parquet",
+  "quantile": 0.1,
+  "note": "价量排名最差 10% 剔除，从 51-200 名补位"
+ },
+ "timing": {
+  "enabled": false,
+  "csv": null,
+  "note": "择时闸门默认关闭；启用时指向 build_timing 产出的 csv"
+ },
+ "accounts": {
+  "JLQ-4.1-Flash": {
+   "models": [
+    "<leg-1>",
+    "<leg-2>"
+   ],
+   "buffer_exit_n": 50,
+   "buffer_mode": "fixed",
+   "output_dir": "reports/strategy_v1/jlq4_flash",
+   "leg_weights": null,
+   "leg_weights_note": "None = 等权；给出各腿权重后按 rank 加权，自动归一化"
   },
-  "veto": {
-    "enabled": true,
-    "path": "predictions_live_dlin_price52.parquet",
-    "quantile": 0.10,
-    "note": "价量排名最差 10% 剔除，从 51-200 名补位"
+  "JLQ-4.1-Pro": {
+   "models": [
+    "lgbm_new",
+    "dlin_micro12",
+    "cv_ridge",
+    "gdcn"
+   ],
+   "buffer_exit_n": 120,
+   "buffer_mode": "fixed",
+   "output_dir": "reports/strategy_v1/jlq4_pro",
+   "leg_weights": null,
+   "leg_weights_note": "None = 等权；给出各腿权重后按 rank 加权，自动归一化"
+  }
+ },
+ "models": {
+  "cv_ridge": {
+   "kind": "ridge",
+   "weights": "models/ridge/cv_ridge_weights.json",
+   "features": "37",
+   "train": "2016-11-21~2022-11-16",
+   "alpha": 1.0
   },
-  "timing": {
-    "enabled": false,
-    "csv": null,
-    "note": "择时闸门默认关闭；启用时指向 build_timing 产出的 csv"
+  "gdcn": {
+   "kind": "gdcn",
+   "checkpoint": "models/gated_dwtcn/GatedDWTcnRegressor_best_composite.pt",
+   "features": "101",
+   "seq_len": 20,
+   "epochs": 35,
+   "gate_rank": 20
   },
-  "accounts": {
-    "JLQ-4.1-Flash": {
-      "models": ["<leg-1>", "<leg-2>"],
-      "buffer_exit_n": 50,
-      "buffer_mode": "fixed",
-      "output_dir": "reports/strategy_v1/jlq4_flash"
-    },
-    "JLQ-4.1-Pro": {
-      "models": ["lgbm_new", "dlin_micro12", "cv_ridge", "gdcn"],
-      "buffer_exit_n": 120,
-      "buffer_mode": "fixed",
-      "output_dir": "reports/strategy_v1/jlq4_pro"
-    }
+  "lgbm_new": {
+   "kind": "lightgbm",
+   "checkpoint": "models/lightgbm/LightGBMReturnRegressor_best300.txt",
+   "features": "101",
+   "target": "5d_rank",
+   "trees": 300,
+   "leaves": 7,
+   "min_child_samples": 1000,
+   "feature_fraction": 0.2
   },
-  "models": {
-    "cv_ridge": {"kind": "ridge", "weights": "models/ridge/cv_ridge_weights.json", "features": "37", "train": "2016-11-21~2022-11-16", "alpha": 1.0},
-    "gdcn": {"kind": "gdcn", "checkpoint": "models/gated_dwtcn/GatedDWTcnRegressor_best_composite.pt", "features": "101", "seq_len": 20, "epochs": 35, "gate_rank": 20},
-    "lgbm_new": {"kind": "lightgbm", "checkpoint": "models/lightgbm/LightGBMReturnRegressor_best300.txt", "features": "101", "target": "5d_rank", "trees": 300, "leaves": 7, "min_child_samples": 1000, "feature_fraction": 0.2},
-    "dlin_micro12": {"kind": "dlinear", "checkpoint": "models/dlinear/micro12/DLinearPanelRegressor_best_composite.pt", "features": "12", "seq_len": 10},
-    "dlin_price52": {"kind": "dlinear", "checkpoint": "models/dlinear/price52/DLinearPanelRegressor_best_composite.pt", "features": "52", "seq_len": 20, "role": "veto_only"}
+  "dlin_micro12": {
+   "kind": "dlinear",
+   "checkpoint": "models/dlinear/micro12/DLinearPanelRegressor_best_composite.pt",
+   "features": "12",
+   "seq_len": 10
   },
-  "notes": [
-    "本文件含模型与账户配置，已加入 .gitignore，不提交",
-    "改模型/权重/成本只需改这里，代码不再硬编码账户腿"
-  ]
+  "dlin_price52": {
+   "kind": "dlinear",
+   "checkpoint": "models/dlinear/price52/DLinearPanelRegressor_best_composite.pt",
+   "features": "52",
+   "seq_len": 20,
+   "role": "veto_only"
+  }
+ },
+ "notes": [
+  "本文件含模型与账户配置，已加入 .gitignore，不提交",
+  "改模型/权重/成本只需改这里，代码不再硬编码账户腿"
+ ]
 }

@@ -106,6 +106,7 @@ def main() -> None:
         models = PRO
 
     out_dir = args.output_dir or Path(acc.get("output_dir", str(EVIDENCE)))
+    leg_weights = {str(k): float(v) for k, v in (acc.get("leg_weights") or {}).items()}
 
     result = build_ledger(
         args.exp_dir, args.price_path, out_dir, pd.Timestamp(args.start),
@@ -114,6 +115,7 @@ def main() -> None:
         tuple(args.buy_slippage_bps), args.sell_slippage_bps, args.cash_ratio,
         buffer_exit_n=buffer_exit_n,
         buffer_mode=buffer_mode,
+        leg_weights=leg_weights or None,
         tier1_only=tier1_only,
         regime_csv_path=str(args.regime_csv) if defence_score is not None else "",
         regime_defense_score=defence_score,
