@@ -23,15 +23,14 @@ import numpy as np
 import pandas as pd
 import torch
 
-from src.config.paths import PRODUCTION_EXP_DIR
-from src.config.strategy_config import load_strategy
+from src.config.strategy_config import LIVE_ACCOUNT_NAMES, load_live_strategy, load_strategy
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 
 
-from src.backtest.ensemble_utils import smooth_predictions
+from src.portfolio.scoring import smooth_predictions
 from src.data.dataset_builder import PanelDatasetBuilder
 from src.experiment.data import preprocess_experiment_data
 from src.experiment.runner import _apply_feature_signs
@@ -483,7 +482,7 @@ def export_live_selection_checkpoint_v2(
     return output
 
 
-_ACCOUNT_LABELS = {"JLQ-4.1-Flash": "flash", "JLQ-4.1-Pro": "pro"}
+_ACCOUNT_LABELS = {name.casefold(): alias for alias, name in LIVE_ACCOUNT_NAMES.items()}
 
 
 def checkpoint_accounts() -> dict[str, tuple[str, ...]]:
@@ -496,7 +495,7 @@ def checkpoint_accounts() -> dict[str, tuple[str, ...]]:
     cfg = load_strategy()
     resolved: dict[str, tuple[str, ...]] = {}
     for name, spec in cfg.get("accounts", {}).items():
-        label = _ACCOUNT_LABELS.get(name, name.lower().split("-")[-1])
+        label = _ACCOUNT_LABELS.get(name.casefold(), name.lower().split("-")[-1])
         tags = tuple(spec.get("models", ()))
         if not tags:
             raise ValueError(f"account {name!r} has no models in the strategy config")
@@ -530,11 +529,11 @@ def write_account_checkpoints(
 def main() -> None:
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exp-dir", type=Path, default=PRODUCTION_EXP_DIR)
+    parser.add_argument("--exp-dir", type=Path, default=None)
     parser.add_argument("--panel", type=Path, default=None,
                         help="factor panel parquet (frozen-1500 rows)")
-    parser.add_argument("--smooth-window", type=int, default=10)
-    parser.add_argument("--top-n", type=int, default=50)
+    parser.add_argument("--smooth-window", type=int, default=None)
+    parser.add_argument("--top-n", type=int, default=None)
     parser.add_argument("--predict-from", default=None,
                         help="YYYY-MM-DD; earlier rows are warm-up only")
     parser.add_argument("--tags", nargs="*", default=None,
@@ -542,20 +541,24 @@ def main() -> None:
     parser.add_argument("--checkpoint-only", action="store_true",
                         help="skip prediction; only publish per-account checkpoints")
     args = parser.parse_args()
-    if args.checkpoint_only:
-        write_account_checkpoints(args.exp_dir, args.smooth_window, args.top_n)
-        return
-    if args.panel is None:
+    if not args.checkpoint_only and args.panel is None:
         parser.error("--panel is required unless --checkpoint-only is given")
+    cfg = load_live_strategy()
+    exp_dir = args.exp_dir or cfg.exp_dir
+    smooth_window = cfg.smooth_window if args.smooth_window is None else args.smooth_window
+    top_n = cfg.top_n if args.top_n is None else args.top_n
+    if args.checkpoint_only:
+        write_account_checkpoints(exp_dir, smooth_window, top_n)
+        return
     factor_df = pd.read_parquet(args.panel)
     factor_df["time"] = pd.to_datetime(factor_df["time"]).dt.normalize()
     predict_from = (
         pd.Timestamp(args.predict_from) if args.predict_from else None)
     checkpoint = generate_live_predictions_v2(
-        exp_dir=args.exp_dir,
+        exp_dir=exp_dir,
         factor_df=factor_df,
-        smooth_window=args.smooth_window,
-        top_n=args.top_n,
+        smooth_window=smooth_window,
+        top_n=top_n,
         tags=tuple(args.tags) if args.tags else None,
         predict_from=predict_from,
     )

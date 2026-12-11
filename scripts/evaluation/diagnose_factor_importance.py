@@ -110,7 +110,7 @@ def evaluate_prediction_frame(pred_df: pd.DataFrame, data: Any, args: argparse.N
     """Align predictions and run backtest; return Sharpe and full summary."""
     from src.experiment.returns import align_predictions_to_returns
     from src.backtest.engine import TransactionCostConfig, run_backtest
-    from src.backtest.portfolio import PortfolioConfig
+    from src.portfolio.weights import PortfolioConfig
     pred_df = pred_df.copy()
     pred_df["time"] = pd.to_datetime(pred_df["time"])
     pred_df["stock_id"] = pred_df["stock_id"].astype(str).str.zfill(6)

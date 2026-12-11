@@ -11,41 +11,43 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.config.paths import EVIDENCE, LEGACY_UNIFIED_DAILY, MARKET_REGIME_CSV, PRODUCTION_EXP_DIR
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 
-from src.backtest.live_account import build_ledger
-from src.config.strategy_config import account as cfg_account, load_strategy
+from src.reporting.live_ledger import build_ledger
+from src.config.strategy_config import load_live_strategy
+
+
+def _override(cli_value, config_value):
+    return config_value if cli_value is None else cli_value
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Replay and save the live EW-rank-10d account")
-    parser.add_argument("--start", default="2026-07-20")
-    parser.add_argument("--capital", type=float, default=200_000.0)
-    parser.add_argument("--top-n", type=int, default=50)
-    parser.add_argument("--smooth-window", type=int, default=10)
-    parser.add_argument("--exp-dir", type=Path, default=PRODUCTION_EXP_DIR)
-    parser.add_argument("--price-path", type=Path, default=LEGACY_UNIFIED_DAILY)
+    parser.add_argument("--start", default=None)
+    parser.add_argument("--capital", type=float, default=None)
+    parser.add_argument("--top-n", type=int, default=None)
+    parser.add_argument("--smooth-window", type=int, default=None)
+    parser.add_argument("--exp-dir", type=Path, default=None)
+    parser.add_argument("--price-path", type=Path, default=None)
     parser.add_argument("--output-dir", type=Path, default=None,
                         help="defaults to the account output_dir in configs/strategy.json")
-    parser.add_argument("--commission-rate", type=float, default=0.0003)
-    parser.add_argument("--min-commission", type=float, default=5.0)
-    parser.add_argument("--stamp-tax-rate", type=float, default=0.0005)
+    parser.add_argument("--commission-rate", type=float, default=None)
+    parser.add_argument("--min-commission", type=float, default=None)
+    parser.add_argument("--stamp-tax-rate", type=float, default=None)
     parser.add_argument("--buy-slippage-bps", type=float, nargs=3, metavar=("TIER1", "TIER2", "TIER3"),
-                        default=(0.0, 0.0, 0.0),
-                        help="Three rank-tier buy slippages in bps (default: 0 0 0, post-close trading)")
-    parser.add_argument("--sell-slippage-bps", type=float, default=0.0)
-    parser.add_argument("--cash-ratio", type=float, default=0.98)
+                        default=None,
+                        help="Three rank-tier buy slippages in bps")
+    parser.add_argument("--sell-slippage-bps", type=float, default=None)
+    parser.add_argument("--cash-ratio", type=float, default=None)
     parser.add_argument("--strategy", type=str, default="flash",
                         choices=("flash", "pro"),
-                        help="flash=JLQ-4-Flash (Cv37 Ridge + GDCN, buf50); "
-                             "pro=JLQ-4-Pro (four models + buf120)")
+                        help="select the flash or pro account from the strategy configuration")
     parser.add_argument("--buffer-exit-n", type=int, default=None)
     parser.add_argument("--buffer-mode", type=str, default=None)
     parser.add_argument("--tier1-only", action="store_true", default=None)
-    parser.add_argument("--regime-csv", type=Path, default=MARKET_REGIME_CSV)
+    parser.add_argument("--regime-csv", type=Path, default=None)
     parser.add_argument("--regime-defense-score", type=float, default=None)
     parser.add_argument("--regime-danger-ratio", type=float, default=None)
     parser.add_argument("--regime-recovery-steps", type=int, default=None)
@@ -54,78 +56,58 @@ def main() -> None:
                              "(src.backtest.timing); off by default")
     parser.add_argument("--dividend-path", type=Path, default=None,
                         help="Optional dividend events parquet (stock_id/record_date/ex_date/pay_date/cash_div_tax/stk_div)")
-    parser.add_argument("--veto-quantile", type=float, default=0.10,
-                        help="price-volume veto: drop the worst q of the ranking")
+    parser.add_argument("--veto-quantile", type=float, default=None,
+                        help="price-volume veto: assign the lowest score to the worst quantile")
     parser.add_argument("--models", type=str, default=None,
                         choices=("trio", "quad"),
-                        help="trio=Flash legs (Cv+GDCN); quad=Pro four models")
+                        help="legacy model alias; the selected account supplies the models")
     args = parser.parse_args()
 
-    # Strategy presets (fallback when configs/strategy.json is absent)
-    # 2026-12-04: production trio swapped to Cv37 Ridge + GDCN (the old
-    # new79/old79 DLinear pair is retired; it stays on disk for reference).
-    # 2026-12-05: two live accounts only.
-    #   JLQ-4-Flash = Cv37 Ridge + GDCN            (buf50)
-    #   JLQ-4-Pro   = DLinear new79/old79 + GDCN + LGBM (buf120, four models)
-    # 2026-12-09 (JLQ-4.1): new79/old79 retired from development.  Both
-    # accounts now carry the same price-volume veto overlay (bottom 10% of
-    # the price-volume ranking is excluded, refilled from ranks 51-200).
-    FLASH = ("cv_ridge", "gdcn")
-    PRO = ("lgbm_new", "dlin_micro12", "cv_ridge", "gdcn")
-    VETO_PATH = args.exp_dir / "predictions_live_dlin_price52.parquet"
-    cfg = load_strategy()
-    acc = cfg_account(cfg, "JLQ-4.1-Pro" if args.strategy == "pro" else "JLQ-4.1-Flash")
-    cfg_models = tuple(acc.get("models", ()))
-    if cfg_models:
-        FLASH = PRO = cfg_models
-        if args.strategy == "pro":
-            PRO = cfg_models
+    cfg = load_live_strategy()
+    acc = cfg.account(args.strategy)
+    regime = cfg.regime
+    costs = cfg.costs
+    exp_dir = args.exp_dir or cfg.exp_dir
+    defense_score = _override(args.regime_defense_score, regime.defense_score)
+    veto_quantile = _override(args.veto_quantile, cfg.veto.quantile)
+    veto_path = None
+    if cfg.veto.enabled and veto_quantile and cfg.veto.path is not None:
+        candidate = exp_dir / cfg.veto.path
+        if candidate.exists():
+            veto_path = candidate
         else:
-            FLASH = cfg_models
-    cfg_veto = cfg.get("veto", {})
-    cfg_timing = cfg.get("timing", {})
-    if args.strategy == "pro":
-        buffer_exit_n = args.buffer_exit_n or int(acc.get("buffer_exit_n", 120))
-        buffer_mode = args.buffer_mode or "fixed"
-        tier1_only = bool(args.tier1_only)
-        defence_score = args.regime_defense_score  # None = disabled
-        danger_ratio = args.regime_danger_ratio or 0.80
-        recovery_steps = args.regime_recovery_steps or 3
-        models = PRO
-    else:  # flash
-        buffer_exit_n = args.buffer_exit_n or int(acc.get("buffer_exit_n", 50))
-        buffer_mode = args.buffer_mode or "fixed"
-        tier1_only = bool(args.tier1_only)
-        defence_score = args.regime_defense_score  # None = disabled
-        danger_ratio = args.regime_danger_ratio or 0.80
-        recovery_steps = args.regime_recovery_steps or 3
-        models = FLASH
-    if args.models == "trio":
-        models = FLASH
-    elif args.models == "quad":
-        models = PRO
+            print(f"  [warn] configured veto prediction file missing: {candidate}", flush=True)
 
-    out_dir = args.output_dir or Path(acc.get("output_dir", str(EVIDENCE)))
-    leg_weights = {str(k): float(v) for k, v in (acc.get("leg_weights") or {}).items()}
+    timing_csv = args.timing_csv
+    if timing_csv is None and cfg.timing.enabled:
+        timing_csv = acc.timing_csv or cfg.timing.csv
 
     result = build_ledger(
-        args.exp_dir, args.price_path, out_dir, pd.Timestamp(args.start),
-        args.capital, args.top_n, args.smooth_window, args.commission_rate,
-        args.min_commission, args.stamp_tax_rate,
-        tuple(args.buy_slippage_bps), args.sell_slippage_bps, args.cash_ratio,
-        buffer_exit_n=buffer_exit_n,
-        buffer_mode=buffer_mode,
-        leg_weights=leg_weights or None,
-        tier1_only=tier1_only,
-        regime_csv_path=str(args.regime_csv) if defence_score is not None else "",
-        regime_defense_score=defence_score,
-        regime_danger_ratio=danger_ratio,
-        regime_recovery_steps=recovery_steps,
-        models=models,
-        dividend_path=args.dividend_path or cfg.get("dividend_path"),
-        timing_csv=args.timing_csv or acc.get("timing_csv") or cfg_timing.get("csv"),
-        veto_path=(VETO_PATH if VETO_PATH.exists() else None) if (args.veto_quantile and cfg_veto.get("enabled", True)) else None,
-        veto_quantile=args.veto_quantile or float(cfg_veto.get("quantile", 0.10)),
+        exp_dir, args.price_path or cfg.price_path, args.output_dir or acc.output_dir,
+        pd.Timestamp(_override(args.start, cfg.start)),
+        _override(args.capital, cfg.capital),
+        _override(args.top_n, cfg.top_n),
+        _override(args.smooth_window, cfg.smooth_window),
+        _override(args.commission_rate, costs.commission_rate),
+        _override(args.min_commission, costs.min_commission),
+        _override(args.stamp_tax_rate, costs.stamp_tax_rate),
+        tuple(_override(args.buy_slippage_bps, costs.buy_slippage_bps)),
+        _override(args.sell_slippage_bps, costs.sell_slippage_bps),
+        _override(args.cash_ratio, costs.cash_ratio),
+        buffer_exit_n=args.buffer_exit_n or acc.buffer_exit_n,
+        buffer_mode=args.buffer_mode or acc.buffer_mode,
+        leg_weights=acc.leg_weights,
+        tier1_only=_override(args.tier1_only, acc.tier1_only),
+        regime_csv_path=str(args.regime_csv or regime.csv) if defense_score is not None else "",
+        regime_defense_score=defense_score,
+        regime_danger_ratio=args.regime_danger_ratio or regime.danger_ratio,
+        regime_recovery_steps=args.regime_recovery_steps or regime.recovery_steps,
+        models=acc.models,
+        dividend_path=args.dividend_path or cfg.dividend_path,
+        timing_csv=timing_csv,
+        veto_path=veto_path,
+        veto_quantile=veto_quantile,
+        live_store_root=cfg.live_store_root,
     )
     latest = result["daily_account"].iloc[-1]
     print(f"Saved EW10d account through {result['daily_account'].index[-1].date()}: "

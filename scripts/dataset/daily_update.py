@@ -38,8 +38,9 @@ from typing import Any, Sequence
 import numpy as np
 import pandas as pd
 
+from src.config.strategy_config import load_live_strategy
 from src.config.write_guard import guard_write
-from src.config.paths import DEFAULT_LIVE_STORE, INPUT, PRODUCTION_EXP_DIR, REPORTS, V2
+from src.config.paths import DEFAULT_LIVE_STORE, INPUT, PRODUCTION_EXP_DIR, V2
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -130,7 +131,6 @@ WEEKLY_FACTOR_DAYS = 14    # factor recompute window for weekly
 SUSPENSION_BUFFER_DAYS = 250  # extra tail beyond max factor history (F007 757d)
 # Legacy live-track inception is 2026-07-20; predictions must start 9 trading
 # days earlier (2026-07-07) so the ledger's 10d smoothing has its warm-up.
-LIVE_TRACK_START = "2026-07-07"
 
 # Columns produced by the PIT merge chain in build_base_panel.  A refresh
 # window must drop these before re-running the chain, otherwise the pandas
@@ -685,6 +685,35 @@ def build_factor_increment(
     return rows
 
 
+def _refresh_predictions(
+    exp_dir: Path, factor_df: pd.DataFrame, tail_dates: Sequence[pd.Timestamp],
+    latest_start: pd.Timestamp,
+) -> Path:
+    from scripts.dataset.live_predict import MODEL_SPECS, _existing_dates
+
+    cfg = load_live_strategy()
+    desired_start = max(pd.Timestamp(cfg.prediction.track_start), tail_dates[0])
+    predict_from = min(desired_start, latest_start)
+    existing_min = min(
+        min(_existing_dates(exp_dir, tag), default=pd.Timestamp.max)
+        for tag in MODEL_SPECS
+    )
+    if existing_min > predict_from:
+        print(f"Prediction backfill: starting {predict_from.date()} "
+              f"(live-track start {cfg.prediction.track_start})", flush=True)
+    checkpoint = generate_live_predictions_v2(
+        exp_dir=exp_dir, factor_df=factor_df, smooth_window=cfg.smooth_window,
+        top_n=cfg.top_n, tags=cfg.prediction.checkpoint_models, predict_from=predict_from,
+    )
+    if cfg.prediction.extra_models:
+        generate_live_predictions_v2(
+            exp_dir=exp_dir, factor_df=factor_df, smooth_window=cfg.smooth_window,
+            top_n=cfg.top_n, tags=cfg.prediction.extra_models,
+            predict_from=predict_from, skip_checkpoint=True,
+        )
+    return checkpoint
+
+
 def run_downstream_refresh(
     store: LiveStore,
     exp_dir: Path,
@@ -710,33 +739,7 @@ def run_downstream_refresh(
         if not tail_dates:
             print("  [downstream] no factor dates in store; skip", flush=True)
             return
-        from scripts.dataset.live_predict import MODEL_SPECS, _existing_dates
-        desired_start = max(pd.Timestamp(LIVE_TRACK_START), tail_dates[0])
-        predict_from = min(desired_start, tail_dates[-1])
-        existing_min = min(
-            min(_existing_dates(exp_dir, tag), default=pd.Timestamp.max)
-            for tag in MODEL_SPECS
-        )
-        if existing_min > predict_from:
-            print(f"Prediction backfill: starting {predict_from.date()} "
-                  f"(legacy live-track start {LIVE_TRACK_START})", flush=True)
-        checkpoint = generate_live_predictions_v2(
-            exp_dir=exp_dir,
-            factor_df=factor_df,
-            smooth_window=10,
-            top_n=50,
-            tags=("dlin_price52", "dlin_micro12", "cv_ridge", "gdcn"),
-            predict_from=predict_from,
-        )
-        generate_live_predictions_v2(
-            exp_dir=exp_dir,
-            factor_df=factor_df,
-            smooth_window=10,
-            top_n=50,
-            tags=("lgbm_new",),
-            predict_from=predict_from,
-            skip_checkpoint=True,
-        )
+        checkpoint = _refresh_predictions(exp_dir, factor_df, tail_dates, tail_dates[-1])
         print(f"  [downstream] predictions refreshed ({checkpoint.name})",
               flush=True)
     else:
@@ -928,40 +931,8 @@ def update_live_store_v2(
         factor_df = pd.concat(
             [factor_tail, factor_increment], ignore_index=True
         ).drop_duplicates(["time", "stock_id"], keep="last")
-        from scripts.dataset.live_predict import MODEL_SPECS, _existing_dates
-        tail_dates = sorted(pd.Timestamp(v)
-                            for v in factor_tail["time"].unique())
-        # Keep prediction history continuous from the legacy live-track start
-        # (2026-07-20) so downstream replay/ledger windows match the old track.
-        desired_start = max(pd.Timestamp(LIVE_TRACK_START), tail_dates[0])
-        predict_from = min(desired_start, min(factor_dates))
-        existing_min = min(
-            min(_existing_dates(exp_dir, tag), default=pd.Timestamp.max)
-            for tag in MODEL_SPECS
-        )
-        if existing_min > predict_from:
-            print(f"Prediction backfill: starting {predict_from.date()} "
-                  f"(legacy live-track start {LIVE_TRACK_START})", flush=True)
-        checkpoint = generate_live_predictions_v2(
-            exp_dir=exp_dir,
-            factor_df=factor_df,
-            smooth_window=10,
-            top_n=50,
-            tags=("dlin_price52", "dlin_micro12", "cv_ridge", "gdcn"),
-            predict_from=predict_from,
-        )
-        # The four-model experiment ledger also needs LGBM F1 live predictions.
-        # Backfill them here (skip_checkpoint keeps the trio checkpoint
-        # untouched); tabular inference is fast.
-        generate_live_predictions_v2(
-            exp_dir=exp_dir,
-            factor_df=factor_df,
-            smooth_window=10,
-            top_n=50,
-            tags=("lgbm_new",),
-            predict_from=predict_from,
-            skip_checkpoint=True,
-        )
+        tail_dates = sorted(pd.Timestamp(v) for v in factor_tail["time"].unique())
+        checkpoint = _refresh_predictions(exp_dir, factor_df, tail_dates, min(factor_dates))
         t.step(f"predictions + checkpoint ({checkpoint.name})")
     else:
         print("--skip-predict: predictions not run", flush=True)
@@ -996,10 +967,10 @@ def update_live_store_v2(
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bootstrap", action="store_true")
-    parser.add_argument("--store-root", type=Path, default=DEFAULT_STORE)
+    parser.add_argument("--store-root", type=Path, default=None)
     parser.add_argument("--v2-root", type=Path, default=V2_ROOT)
     parser.add_argument("--financial-out", type=Path, default=None)
-    parser.add_argument("--exp-dir", type=Path, default=DEFAULT_EXP_DIR)
+    parser.add_argument("--exp-dir", type=Path, default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--end-date", help="inclusive YYYYMMDD")
     parser.add_argument("--skip-pull", action="store_true")
@@ -1052,32 +1023,29 @@ def update_indices(end_date: str | None = None) -> None:
 def run_postprocess() -> None:
     """Regenerate downstream consumers: regime, two ledgers, checkpoints, website."""
     py = sys.executable
-    dividend_path = V2_ROOT / "dividend_events.parquet"
-    dividend_args = ["--dividend-path", str(dividend_path)] if dividend_path.exists() else []
+    cfg = load_live_strategy()
     # Timing gate stays opt-in: the schedule is generated from store prices and
     # only consulted when JULONG_TIMING=vol is set for the run.
     timing_args: list[str] = []
     if str(os.environ.get("JULONG_TIMING", "")).lower() in {"vol", "1", "on"}:
-        timing_path = V2_ROOT / "timing_vol.csv"
+        timing_path = cfg.timing.generated_csv
         try:
             _subprocess("timing schedule",
                         [py, "-m", "scripts.evaluation.build_timing", "--out", str(timing_path)])
             timing_args = ["--timing-csv", str(timing_path)]
         except Exception as exc:  # noqa: BLE001 - never break the daily chain
             print(f"  [warn] timing schedule unavailable ({exc}); running without it", flush=True)
-    if not dividend_args:
-        print("  [warn] dividend_events.parquet missing: ledgers exclude cash dividends", flush=True)
+    if cfg.dividend_path is None:
+        print("  [warn] no dividend path configured: ledgers exclude cash dividends", flush=True)
     _subprocess("market regime", [py, "-m", "src.backtest.market_regime"])
     _subprocess("live ledger (JLQ-4-Flash)",
                 [py, "-m", "scripts.evaluation.live_portfolio",
                  "--strategy", "flash",
-                 "--output-dir", str(REPORTS / "strategy_v1" / "jlq4_flash"),
-                 *dividend_args, *timing_args])
+                 *timing_args])
     _subprocess("live ledger (JLQ-4-Pro)",
                 [py, "-m", "scripts.evaluation.live_portfolio",
                  "--strategy", "pro",
-                 "--output-dir", str(REPORTS / "strategy_v1" / "jlq4_pro"),
-                 *dividend_args, *timing_args])
+                 *timing_args])
     _subprocess("selection checkpoints", [py, "-m", "scripts.dataset.live_predict",
                                          "--checkpoint-only"])
     _subprocess("website assets (dual)",
@@ -1090,7 +1058,10 @@ def run_postprocess() -> None:
 
 def main(argv: Sequence[str] | None = None) -> dict[str, object] | None:
     args = _parser().parse_args(argv)
-    store_root = args.store_root
+    live_run = not (args.bootstrap or args.dry_run or args.weekly)
+    strategy = load_live_strategy() if live_run else None
+    configured_store = strategy.live_store_root if strategy else None
+    store_root = args.store_root or configured_store or DEFAULT_STORE
     if not store_root.is_absolute():
         store_root = PROJECT_ROOT / store_root
     v2_root = args.v2_root
@@ -1099,7 +1070,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object] | None:
     financial_out = args.financial_out or (v2_root / "financial_quarterly_panel.parquet")
     if not financial_out.is_absolute():
         financial_out = PROJECT_ROOT / financial_out
-    exp_dir = args.exp_dir
+    exp_dir = args.exp_dir or (strategy.exp_dir if strategy else DEFAULT_EXP_DIR)
     if not exp_dir.is_absolute():
         exp_dir = PROJECT_ROOT / exp_dir
 

@@ -33,7 +33,7 @@ import torch
 warnings.filterwarnings("ignore", message="X does not have valid feature names")
 
 from src.backtest.engine import TransactionCostConfig
-from src.backtest.portfolio import PortfolioConfig
+from src.portfolio.weights import PortfolioConfig
 from src.config.write_guard import guard_write
 from src.data.dataset_builder import PanelDatasetBuilder
 from src.experiment.config import ExperimentConfig

@@ -1,0 +1,222 @@
+"""Build the production EW-rank account ledger from frozen model predictions.
+
+Run after ``daily_update`` and ``live_predict``.  Deterministic replay of the
+real account from a start date using only date-available information.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from src.account.execution import RealBacktestConfig, run_real_backtest
+from src.config.paths import DEFAULT_LIVE_STORE
+from src.config.write_guard import guard_write
+from src.pipeline.account_prices import load_prices
+from src.pipeline.live_store import LiveStore
+from src.portfolio.live_scores import MODELS, apply_price_veto, load_live_predictions
+
+
+def _atomic_parquet(frame: pd.DataFrame, path: Path, index: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    frame.to_parquet(tmp, index=index)
+    tmp.replace(path)
+
+
+def _atomic_json(value: dict, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _website_ledger_tables(
+    result: dict, config: RealBacktestConfig,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    trades = result["trade_log"].copy()
+    snapshots = result["position_snapshots"].copy()
+    if trades.empty:
+        trades = pd.DataFrame(columns=[
+            "date", "action", "stock_id", "shares", "lots", "price", "gross", "fee",
+            "commission", "transfer_fee", "stamp_tax", "reference_price", "slippage_cost",
+        ])
+    else:
+        is_buy = trades["action"].eq("BUY")
+        buy_bps = trades.get("bin", pd.Series(2, index=trades.index)).map(
+            config.buy_slippage_bps,
+        ).fillna(0.0)
+        slip_rate = np.where(
+            is_buy, buy_bps / 10000.0, config.sell_slippage_bps / 10000.0,
+        )
+        trades["reference_price"] = np.where(
+            is_buy, trades["price"] / (1.0 + slip_rate),
+            trades["price"] / (1.0 - slip_rate),
+        )
+        trades["slippage_cost"] = trades["shares"] * (trades["price"] - trades["reference_price"]).abs()
+        trades["commission"] = np.maximum(trades["gross"] * config.commission_rate, config.min_commission)
+        trades["stamp_tax"] = np.where(is_buy, 0.0, trades["gross"] * config.stamp_tax_rate)
+        trades["transfer_fee"] = 0.0
+
+    daily = pd.concat([
+        result["daily_equity"], result["daily_cash"], result["daily_market_value"],
+        result["daily_n_positions"], result["daily_n_buys"], result["daily_n_sells"],
+        result["daily_filtered"].rename("blocked_buys"),
+        result["daily_blocked_sells"].rename("blocked_sells"),
+        result["daily_returns"].rename("daily_return"), result["daily_nav"],
+        result["daily_target_ratio"].rename("target_ratio"),
+        result["daily_capped_ratio"].rename("capped_ratio"),
+        result["daily_realized_ratio"].rename("realized_ratio"),
+        result["daily_budget_source"].rename("budget_source"),
+    ], axis=1).reset_index().rename(columns={"index": "date"})
+
+    if trades.empty:
+        cost_daily = pd.DataFrame(index=pd.DatetimeIndex([], name="date"))
+    else:
+        temp = trades.copy()
+        temp["gross_buy"] = np.where(temp["action"].eq("BUY"), temp["gross"], 0.0)
+        temp["gross_sell"] = np.where(temp["action"].eq("SELL"), temp["gross"], 0.0)
+        temp["realized_pnl_daily"] = temp.get("realized_pnl", pd.Series(0.0, index=temp.index)).fillna(0.0)
+        cost_daily = temp.groupby("date")[[
+            "gross_buy", "gross_sell", "commission", "transfer_fee", "stamp_tax",
+            "slippage_cost", "realized_pnl_daily",
+        ]].sum()
+    daily = daily.merge(cost_daily, left_on="date", right_index=True, how="left")
+    for col in ("gross_buy", "gross_sell", "commission", "transfer_fee", "stamp_tax",
+                "slippage_cost", "realized_pnl_daily"):
+        if col not in daily:
+            daily[col] = 0.0
+        daily[col] = daily[col].fillna(0.0)
+    daily["fees"] = daily["commission"] + daily["transfer_fee"] + daily["stamp_tax"]
+    daily["friction_cost"] = daily["fees"] + daily["slippage_cost"]
+    daily["turnover"] = np.where(
+        daily["equity"] > 0,
+        (daily["gross_buy"] + daily["gross_sell"]) / (2.0 * daily["equity"]), 0.0,
+    )
+    daily["realized_pnl"] = daily["realized_pnl_daily"]
+    if snapshots.empty:
+        daily["unrealized_pnl"] = 0.0
+    else:
+        unrealized = snapshots.groupby("date")["unrealized_pnl"].sum()
+        daily = daily.merge(unrealized.rename("unrealized_pnl"), left_on="date", right_index=True, how="left")
+        daily["unrealized_pnl"] = daily["unrealized_pnl"].fillna(0.0)
+    orders = pd.DataFrame(columns=["date", "stock_id", "side", "shares", "status", "reason"])
+    return daily, trades, orders
+
+
+def build_ledger(
+    exp_dir: Path,
+    price_path: Path,
+    output_dir: Path,
+    start: pd.Timestamp,
+    capital: float,
+    top_n: int,
+    smooth_window: int,
+    commission_rate: float,
+    min_commission: float,
+    stamp_tax_rate: float,
+    buy_slippage_bps: tuple[float, float, float],
+    sell_slippage_bps: float,
+    cash_ratio: float,
+    buffer_exit_n: int = 50,
+    buffer_mode: str = "fixed",
+    tier1_only: bool = False,
+    leg_weights: dict[str, float] | None = None,
+    regime_csv_path: str = "",
+    regime_defense_score: float | None = None,
+    regime_danger_ratio: float = 0.80,
+    regime_recovery_steps: int = 3,
+    models: tuple[str, ...] = MODELS,
+    dividend_path: str | Path | None = None,
+    timing_csv: str | Path | None = None,
+    veto_path: str | Path | None = None,
+    veto_quantile: float = 0.10,
+    end: pd.Timestamp | None = None,
+    live_store_root: str | Path | None = DEFAULT_LIVE_STORE,
+) -> dict:
+    scores = load_live_predictions(exp_dir, smooth_window, start, models=models,
+                                   leg_weights=leg_weights)
+    if veto_path:
+        scores = apply_price_veto(scores, veto_path, veto_quantile, smooth_window)
+    if end is not None:
+        scores = scores[scores["time"] <= end].copy()
+    store = LiveStore(live_store_root) if live_store_root is not None else None
+    prices = load_prices(price_path, start, store=store)
+    if end is not None:
+        prices = prices[prices["time"] <= end].copy()
+    config = RealBacktestConfig(
+        capital=capital, max_stocks=top_n, pred_col="ew_score",
+        position_sizing="budget", cash_ratio=cash_ratio,
+        start_date=start,
+        commission_rate=commission_rate, min_commission=min_commission,
+        stamp_tax_rate=stamp_tax_rate,
+        buy_slippage_bps={1: buy_slippage_bps[0], 2: buy_slippage_bps[1],
+                          3: buy_slippage_bps[2]},
+        sell_slippage_bps=sell_slippage_bps,
+        buffer_exit_n=buffer_exit_n,
+        buffer_mode=buffer_mode,
+        tier1_only=tier1_only,
+        regime_csv_path=regime_csv_path,
+        regime_defense_score=regime_defense_score,
+        regime_danger_ratio=regime_danger_ratio,
+        regime_recovery_steps=regime_recovery_steps,
+        timing_csv=str(timing_csv) if timing_csv else None,
+    )
+    dividends = None
+    if dividend_path:
+        _div_path = Path(dividend_path)
+        if not _div_path.exists():
+            raise FileNotFoundError(f"dividend file not found: {_div_path}")
+        dividends = pd.read_parquet(_div_path)
+        if "stock_id" not in dividends.columns and "ts_code" in dividends.columns:
+            dividends["stock_id"] = dividends["ts_code"].astype(str).str[:6].str.zfill(6)
+        if "stock_id" in dividends.columns:
+            dividends["stock_id"] = dividends["stock_id"].astype(str).str.zfill(6)
+    result = run_real_backtest(scores, prices, config=config, dividends=dividends)
+    account, trades, orders = _website_ledger_tables(result, config)
+    summary = dict(result["summary"])
+    summary.update({
+        "total_fees": float(account["fees"].sum()),
+        "total_slippage_cost": float(account["slippage_cost"].sum()),
+        "total_friction_cost": float(account["friction_cost"].sum()),
+        "execution_assumptions": {
+            "position_sizing": f"top{int(config.max_stocks)}_{config.position_sizing}",
+            "bin_budget_weights": {"strong": 1.0, "elite": 2.0},
+            "cash_ratio": float(cash_ratio),
+            "commission_rate_each_side": float(commission_rate),
+            "minimum_commission_per_order": float(min_commission),
+            "stamp_tax_sell_rate": float(stamp_tax_rate),
+            "transfer_fee_each_side_rate": 0.0,
+            "buy_slippage_bps_by_tier": {
+                "1": float(buy_slippage_bps[0]), "2": float(buy_slippage_bps[1]),
+                "3": float(buy_slippage_bps[2]),
+            },
+            "sell_slippage_bps": float(sell_slippage_bps),
+            "lot_size": int(config.lot_size),
+        },
+    })
+    for name in ("real_account_ew5d.parquet", "real_returns_ew5d.parquet",
+                 "real_positions_ew5d.parquet", "real_trades_ew5d.parquet",
+                 "real_orders_ew5d.parquet", "real_scores_ew5d.parquet",
+                 "real_summary_ew5d.json"):
+        guard_write(output_dir / name, purpose="account ledger", allow=True)
+    _atomic_parquet(account, output_dir / "real_account_ew5d.parquet")
+    _atomic_parquet(result["daily_returns"].rename("strategy_return").reset_index(),
+                    output_dir / "real_returns_ew5d.parquet")
+    _atomic_parquet(result["position_snapshots"], output_dir / "real_positions_ew5d.parquet")
+    _atomic_parquet(trades, output_dir / "real_trades_ew5d.parquet")
+    _atomic_parquet(orders, output_dir / "real_orders_ew5d.parquet")
+    _atomic_parquet(scores, output_dir / "real_scores_ew5d.parquet")
+    _atomic_json(summary, output_dir / "real_summary_ew5d.json")
+    timing_cols = [c for c in ("target_ratio", "capped_ratio", "realized_ratio",
+                               "budget_source") if c in account.columns]
+    if timing_cols:
+        _atomic_parquet(account[["date", *timing_cols]],
+                        output_dir / "real_timing_ew5d.parquet")
+    result["daily_account"] = account.set_index("date")
+    result["trade_log"] = trades
+    result["order_log"] = orders
+    result["summary"] = summary
+    return result

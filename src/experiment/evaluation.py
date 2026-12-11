@@ -13,8 +13,8 @@ from typing import Any
 import pandas as pd
 
 from src.backtest.engine import TransactionCostConfig, run_backtest
-from src.backtest.metrics import prediction_ic_summary, top_bottom_spread
-from src.backtest.portfolio import PortfolioConfig
+from src.utils.backtest_metrics import prediction_ic_summary, top_bottom_spread
+from src.portfolio.weights import PortfolioConfig
 from src.experiment.config import ExperimentConfig
 from src.experiment.returns import align_predictions_to_returns
 

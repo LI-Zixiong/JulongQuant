@@ -22,7 +22,7 @@ import pandas as pd
 
 
 
-from src.config.paths import LEGACY_FACTOR_PANEL_1500, LEGACY_UNIFIED_DAILY, MARKET_REGIME_CSV, MARKET_REGIME_PLOT
+from src.config.paths import DEFAULT_LIVE_STORE, LEGACY_FACTOR_PANEL_1500, LEGACY_UNIFIED_DAILY
 @dataclass(frozen=True)
 
 class RegimeConfig:
@@ -442,14 +442,17 @@ def plot_regime(regime: pd.DataFrame, save_path: str) -> None:
 
 
 if __name__ == "__main__":
+    from src.config.strategy_config import load_live_strategy
     from src.pipeline.live_store import LiveStore
-    regime_df = build_regime(store=LiveStore())
-    csv_path = MARKET_REGIME_CSV
+
+    strategy = load_live_strategy()
+    regime_df = build_regime(store=LiveStore(strategy.live_store_root or DEFAULT_LIVE_STORE))
+    csv_path = strategy.regime.csv
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     regime_df.to_csv(csv_path, index=False)
     print(f"Saved: {csv_path}")
     print(regime_df["regime"].value_counts(dropna=False).to_string())
 
-    plot_regime(regime_df, str(MARKET_REGIME_PLOT))
-    print(f"Saved: {MARKET_REGIME_PLOT}")
+    plot_regime(regime_df, str(strategy.outputs.regime_plot))
+    print(f"Saved: {strategy.outputs.regime_plot}")
 

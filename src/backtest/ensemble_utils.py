@@ -40,8 +40,10 @@ import pandas as pd
 
 
 from src.backtest.engine import TransactionCostConfig, run_backtest
-from src.backtest.metrics import prediction_ic_summary
-from src.backtest.portfolio import PortfolioConfig
+from src.data.keys import normalize_keys
+from src.portfolio.scoring import smooth_predictions
+from src.utils.backtest_metrics import prediction_ic_summary
+from src.portfolio.weights import PortfolioConfig
 
 
 DEFAULT_MODELS = ("lightgbm", "dlinear")
@@ -105,14 +107,6 @@ class EnsembleConfig:
 # ---------------------------------------------------------------------------
 # Loading and normalization
 # ---------------------------------------------------------------------------
-
-
-def normalize_keys(df: pd.DataFrame) -> pd.DataFrame:
-    """Normalize time and stock_id keys for safe joins."""
-    out = df.copy()
-    out["time"] = pd.to_datetime(out["time"]).dt.normalize()
-    out["stock_id"] = out["stock_id"].astype(str).str.strip().str.zfill(6)
-    return out
 
 
 def prediction_path(exp_dir: Path, split: str, model: str, allow_legacy_test_path: bool) -> Path:
@@ -196,26 +190,6 @@ def load_returns(path: Path) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # Prediction transformations
 # ---------------------------------------------------------------------------
-
-
-def smooth_predictions(df: pd.DataFrame, model_cols: Iterable[str], window: int) -> pd.DataFrame:
-    """Apply causal per-stock trailing rolling mean to model predictions.
-
-    window=1 is the raw prediction. The operation uses only current and past
-    predictions for the same stock, so it does not introduce future leakage.
-    """
-    if window < 1:
-        raise ValueError(f"smooth window must be >= 1, got {window}")
-
-    out = df.sort_values(["stock_id", "time"]).reset_index(drop=True).copy()
-    if window == 1:
-        return out.sort_values(["time", "stock_id"]).reset_index(drop=True)
-
-    for col in model_cols:
-        out[col] = out.groupby("stock_id", sort=False)[col].transform(
-            lambda x: x.rolling(window, min_periods=1).mean()
-        )
-    return out.sort_values(["time", "stock_id"]).reset_index(drop=True)
 
 
 def smooth_predictions_with_history(

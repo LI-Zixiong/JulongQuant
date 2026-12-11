@@ -10,7 +10,7 @@ import pandas as pd
 from sklearn.linear_model import RidgeCV
 
 from src.backtest.engine import TransactionCostConfig, run_backtest
-from src.backtest.portfolio import PortfolioConfig
+from src.portfolio.weights import PortfolioConfig
 
 
 # ── Shared helpers ──────────────────────────────────────────

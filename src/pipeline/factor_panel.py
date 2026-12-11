@@ -2504,6 +2504,7 @@ def winsorize_zscore(
     if target_dates is not None and len(target_dates) == 0:
         return df
     live_mode = target_dates is not None
+    live_mask = None
 
     for name in factor_names:
         raw_col = f"{name}_raw"
@@ -2530,26 +2531,22 @@ def winsorize_zscore(
             and name in neutralize_set
         ):
             work_cols.append(config.industry_col)
-        work = df[work_cols].copy()
-        work["_idx"] = np.arange(len(work))
         if live_mode:
-            live_mask = work[dates_col].isin(target_dates)
+            if live_mask is None:
+                live_mask = df[dates_col].isin(target_dates)
             if not live_mask.any():
                 continue
-            # Restrict statistics to target dates only (P1): cross-sectional
-            # quantiles/mean/std are per-date independent; dropping non-target
-            # dates does not change target-date values but cuts the work by
-            # ~len(history)/1.
-            work = work.loc[live_mask].copy()
+            # Each date has independent statistics. Select target rows and
+            # required columns before copying data into the work frame.
+            work = df.loc[live_mask, work_cols].copy()
+        else:
+            work = df[work_cols].copy()
 
-        q_lower = work.groupby(dates_col, sort=False)[raw_col].quantile(
-            config.winsorize_lower,
+        bounds = work.groupby(dates_col, sort=False)[raw_col].quantile(
+            [config.winsorize_lower, config.winsorize_upper],
         )
-        q_upper = work.groupby(dates_col, sort=False)[raw_col].quantile(
-            config.winsorize_upper,
-        )
-        lower = work[dates_col].map(q_lower)
-        upper = work[dates_col].map(q_upper)
+        lower = work[dates_col].map(bounds.iloc[::2].droplevel(-1))
+        upper = work[dates_col].map(bounds.iloc[1::2].droplevel(-1))
         w_col = f"{name}_w"
         work["_w"] = work[raw_col].clip(lower, upper)
 
@@ -2561,14 +2558,16 @@ def winsorize_zscore(
             has_industry = work[config.industry_col].notna().values
             if has_industry.any():
                 group_keys = [dates_col, config.industry_col]
-                mu_ind = work.loc[has_industry].groupby(group_keys)["_w"].transform("mean")
-                sd_ind = work.loc[has_industry].groupby(group_keys)["_w"].transform("std")
+                groups = work.loc[has_industry].groupby(group_keys)["_w"]
+                mu_ind = groups.transform("mean")
+                sd_ind = groups.transform("std")
                 work.loc[has_industry, "_w"] = (
                     work.loc[has_industry, "_w"] - mu_ind
                 ) / sd_ind.where(sd_ind > 1e-10, 1.0)
 
-        mu = work.groupby(dates_col)["_w"].transform("mean")
-        sd = work.groupby(dates_col)["_w"].transform("std")
+        groups = work.groupby(dates_col)["_w"]
+        mu = groups.transform("mean")
+        sd = groups.transform("std")
         z = (work["_w"] - mu) / sd.where(sd > 1e-10, 1.0)
         nan_share = float(z.isna().mean())
         raise_ratio = (

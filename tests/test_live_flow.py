@@ -1,63 +1,10 @@
 from __future__ import annotations
 
-import importlib.util
-import sys
-import types
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def _project_file(flat_name: str, project_relative: str) -> Path:
-    flat = ROOT / flat_name
-    return flat if flat.exists() else ROOT / project_relative
-
-
-_SRC_STUB_KEYS = ("src", "src.backtest", "src.backtest.metrics")
-
-
-def _load_real_backtest():
-    # The stubs exist only for the duration of exec_module: a bare ModuleType has
-    # no __path__, so leaving `src` in sys.modules makes every later import of an
-    # as-yet-unloaded src.* submodule fail with "'src' is not a package" (and would
-    # hand the stub metrics module to any test that imported it).  real_backtest.py
-    # binds summarize_backtest at module level, so restoring afterwards is safe.
-    saved = {k: sys.modules.get(k) for k in _SRC_STUB_KEYS}
-    src = types.ModuleType("src")
-    backtest = types.ModuleType("src.backtest")
-    metrics = types.ModuleType("src.backtest.metrics")
-
-    def summarize_backtest(returns, periods_per_year=252):
-        values = pd.Series(returns).fillna(0.0)
-        nav = pd.concat([pd.Series([1.0]), (1 + values).cumprod()], ignore_index=True)
-        dd = nav / nav.cummax() - 1
-        return {"sharpe_ratio": 0.0, "max_drawdown": float(-dd.min()),
-                "annualized_return": float(values.mean() * periods_per_year),
-                "hit_rate": float((values > 0).mean())}
-
-    metrics.summarize_backtest = summarize_backtest
-    try:
-        sys.modules.update(
-            {"src": src, "src.backtest": backtest, "src.backtest.metrics": metrics})
-        path = _project_file("real_backtest.py", "src/backtest/real_backtest.py")
-        spec = importlib.util.spec_from_file_location("real_backtest_under_test", path)
-        module = importlib.util.module_from_spec(spec)
-        assert spec.loader is not None
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        for key, original in saved.items():
-            if original is None:
-                sys.modules.pop(key, None)
-            else:
-                sys.modules[key] = original
-
-
-RB = _load_real_backtest()
+from src.backtest import real_backtest as RB
+from website.convert_data import _published_nav
 
 
 def _panels(limit_down_a_on_day2=False):
@@ -191,17 +138,11 @@ def test_all_fills_are_board_lots_and_cash_never_negative():
 
 
 def test_public_nav_has_exact_inception_anchor():
-    path = _project_file("convert_data.py", "website/convert_data.py")
-    spec = importlib.util.spec_from_file_location("convert_data_under_test", path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
     account = pd.DataFrame({
         "date": pd.to_datetime(["2026-07-20", "2026-07-21"]),
         "equity": [199_900.0, 201_000.0], "cash": [10_000.0, 11_000.0],
         "market_value": [189_900.0, 190_000.0], "n_positions": [2, 2],
     })
-    public = module._published_nav(account, pd.Timestamp("2026-07-20"), 200_000.0)
+    public = _published_nav(account, pd.Timestamp("2026-07-20"), 200_000.0)
     assert public.iloc[0]["published_nav"] == 1.0
     assert np.isclose(public.iloc[1]["published_nav"], 1.005)

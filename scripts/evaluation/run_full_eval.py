@@ -48,8 +48,8 @@ from src.backtest.bayes_blender import (
 )
 from src.backtest.ensemble_utils import normalize_keys, backtest_score, smooth_predictions
 from src.experiment.config import ExperimentConfig
-from src.backtest.portfolio import PortfolioConfig
-from src.backtest.real_backtest import RealBacktestConfig, run_real_backtest
+from src.portfolio.weights import PortfolioConfig
+from src.account.execution import RealBacktestConfig, run_real_backtest
 
 # ── Config ──────────────────────────────────────────────────
 

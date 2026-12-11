@@ -8,11 +8,11 @@ from typing import Any
 import pandas as pd
 import numpy as np
 
-from src.backtest.metrics import (
+from src.utils.backtest_metrics import (
     cumulative_nav,
     summarize_backtest,
 )
-from src.backtest.portfolio import PortfolioConfig, build_portfolio_weights
+from src.portfolio.weights import PortfolioConfig, build_portfolio_weights
 
 
 @dataclass

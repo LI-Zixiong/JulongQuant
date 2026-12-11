@@ -36,7 +36,7 @@ from scripts.experiment.run_walkforward import (
     load_101_factors,
 )
 from src.backtest.engine import TransactionCostConfig
-from src.backtest.portfolio import PortfolioConfig
+from src.portfolio.weights import PortfolioConfig
 from src.data.dataset_builder import PanelDatasetBuilder
 from src.experiment.data import prepare_experiment_data
 from src.experiment.evaluation import evaluate_prediction_split

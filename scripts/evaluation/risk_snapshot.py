@@ -8,21 +8,13 @@ Newey-West 标准误，窗口 = 最近 250 个共同交易日。
 """
 from __future__ import annotations
 
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 from scipy import stats as st
 
+from src.config.strategy_config import LIVE_ACCOUNT_NAMES, load_live_strategy
 from src.utils.stats import newey_west_se
 
-ROOT = Path(__file__).resolve().parents[2]
-FF5 = ROOT / "dataset/processed/v2/ff5_factors_v2_close.parquet"
-ACCOUNTS = {
-    "JLQ-4.1-Flash": ROOT / "reports/strategy_v1/jlq4_flash",
-    "JLQ-4.1-Pro": ROOT / "reports/strategy_v1/jlq4_pro",
-}
-OUT = ROOT / "reports/monitor/risk_snapshot.csv"
 WINDOW = 250
 COLS = ["MKT", "SMB", "HML", "RMW", "CMA"]
 
@@ -41,10 +33,12 @@ def regress(y: np.ndarray, X: np.ndarray) -> dict[str, float]:
 
 
 def main() -> None:
-    ff5 = pd.read_parquet(FF5)
+    cfg = load_live_strategy()
+    ff5 = pd.read_parquet(cfg.outputs.ff5_panel)
     ff5.index = pd.to_datetime(ff5.index)
     rows = []
-    for name, d in ACCOUNTS.items():
+    for alias, account in cfg.accounts.items():
+        name, d = LIVE_ACCOUNT_NAMES[alias], account.output_dir
         acc = pd.read_parquet(d / "real_account_ew5d.parquet")
         acc["date"] = pd.to_datetime(acc["date"])
         ret = acc.set_index("date")["nav"].pct_change().dropna()
@@ -72,10 +66,11 @@ def main() -> None:
     if not rows:
         return
     new = pd.DataFrame(rows)
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    old = pd.read_csv(OUT) if OUT.exists() else pd.DataFrame(columns=new.columns)
+    out = cfg.outputs.risk_snapshot
+    out.parent.mkdir(parents=True, exist_ok=True)
+    old = pd.read_csv(out) if out.exists() else pd.DataFrame(columns=new.columns)
     merged = pd.concat([old, new]).drop_duplicates(subset=["date", "account"], keep="last")
-    merged.sort_values(["date", "account"]).to_csv(OUT, index=False)
+    merged.sort_values(["date", "account"]).to_csv(out, index=False)
     print(new.to_string(index=False))
 
 

@@ -27,13 +27,6 @@ _HISTORY_BANDS = (2, 7, 24, 63, 120, 260, 380, 760)
 _SHARED_CACHE_BANDS = {"capm_252", "financial_pit", "return_moments"}
 
 
-def _tail(frame: pd.DataFrame, date_col: str, count: int) -> pd.DataFrame:
-    dates = pd.DatetimeIndex(frame[date_col].dropna().unique()).sort_values()
-    if len(dates) <= count:
-        return frame
-    return frame[frame[date_col] >= dates[-count]]
-
-
 def _band_tail_legacy(
     frame: pd.DataFrame,
     date_col: str,
