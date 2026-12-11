@@ -308,5 +308,6 @@ ref/
 # 原始行情与运行日志（不入库）
 dataset/raw/
 logs/
-configs/*.json
+configs/*
 !configs/strategy.example.json
+!configs/*.md
