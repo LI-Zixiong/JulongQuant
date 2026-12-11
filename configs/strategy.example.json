@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "version": "4.1",
-  "as_of": "2026-12-09",
-  "exp_dir": "dataset/output/experiment_888",
-  "start": "2026-07-20",
-  "capital": 200000.0,
-  "top_n": 50,
-  "smooth_window": 10,
-  "dividend_path": "dataset/processed/v2/dividend_events.parquet",
+  "version": "x.y",
+  "as_of": "2026-01-01",
+  "exp_dir": "dataset/output/experiment_example",
+  "start": "2020-01-01",
+  "capital": 100000.0,
+  "top_n": 20,
+  "smooth_window": 5,
+  "dividend_path": "dataset/processed/example_dividend_events.parquet",
   "costs": {
     "commission_rate": 0.0003,
     "min_commission": 5.0,
@@ -18,29 +18,29 @@
       0.0
     ],
     "sell_slippage_bps": 0.0,
-    "cash_ratio": 0.98
+    "cash_ratio": 0.95
   },
   "veto": {
-    "enabled": true,
-    "path": "predictions_live_dlin_price52.parquet",
+    "enabled": false,
+    "path": null,
     "quantile": 0.1,
-    "note": "价量排名最差分位的组合分置为 -1，预测记录保留"
+    "note": "示例默认关闭；启用时 path 指向 configs 同目录下的预测文件"
   },
   "timing": {
     "enabled": false,
     "csv": null,
     "note": "择时闸门默认关闭；启用时指向 build_timing 产出的 csv",
-    "generated_csv": "dataset/processed/v2/timing_vol.csv"
+    "generated_csv": "dataset/processed/example_timing_vol.csv"
   },
   "accounts": {
     "JLQ-4.1-Flash": {
       "models": [
-        "cv_ridge",
-        "gdcn"
+        "model_a",
+        "model_b"
       ],
-      "buffer_exit_n": 50,
+      "buffer_exit_n": 20,
       "buffer_mode": "fixed",
-      "output_dir": "reports/strategy_v1/jlq4_flash",
+      "output_dir": "reports/strategy/account_a",
       "leg_weights": null,
       "leg_weights_note": "None = 等权；给出各腿权重后按 rank 加权，自动归一化",
       "tier1_only": false,
@@ -48,14 +48,14 @@
     },
     "JLQ-4.1-Pro": {
       "models": [
-        "lgbm_new",
-        "dlin_micro12",
-        "cv_ridge",
-        "gdcn"
+        "model_a",
+        "model_b",
+        "model_c",
+        "model_d"
       ],
-      "buffer_exit_n": 120,
+      "buffer_exit_n": 40,
       "buffer_mode": "fixed",
-      "output_dir": "reports/strategy_v1/jlq4_pro",
+      "output_dir": "reports/strategy/account_b",
       "leg_weights": null,
       "leg_weights_note": "None = 等权；给出各腿权重后按 rank 加权，自动归一化",
       "tier1_only": false,
@@ -63,77 +63,54 @@
     }
   },
   "models": {
-    "cv_ridge": {
+    "model_a": {
       "kind": "ridge",
-      "weights": "models/ridge/cv_ridge_weights.json",
-      "features": "37",
-      "train": "2016-11-21~2022-11-16",
-      "alpha": 1.0
+      "weights": "models/example/model_a_weights.json"
     },
-    "gdcn": {
+    "model_b": {
+      "kind": "dlinear",
+      "checkpoint": "models/example/model_b.pt",
+      "seq_len": 1
+    },
+    "model_c": {
       "kind": "gdcn",
-      "checkpoint": "models/gated_dwtcn/GatedDWTcnRegressor_best_composite.pt",
-      "features": "101",
-      "seq_len": 20,
-      "epochs": 35,
-      "gate_rank": 20
+      "checkpoint": "models/example/model_c.pt"
     },
-    "lgbm_new": {
+    "model_d": {
       "kind": "lightgbm",
-      "checkpoint": "models/lightgbm/LightGBMReturnRegressor_best300.txt",
-      "features": "101",
-      "target": "5d_rank",
-      "trees": 300,
-      "leaves": 7,
-      "min_child_samples": 1000,
-      "feature_fraction": 0.2
-    },
-    "dlin_micro12": {
-      "kind": "dlinear",
-      "checkpoint": "models/dlinear/micro12/DLinearPanelRegressor_best_composite.pt",
-      "features": "12",
-      "seq_len": 10
-    },
-    "dlin_price52": {
-      "kind": "dlinear",
-      "checkpoint": "models/dlinear/price52/DLinearPanelRegressor_best_composite.pt",
-      "features": "52",
-      "seq_len": 20,
-      "role": "veto_only"
+      "checkpoint": "models/example/model_d.txt"
     }
   },
   "notes": [
-    "本文件是配置示例。实际策略填写在 configs/strategy.json 并保持私有。",
-    "示例佣金沿用重构前账本 CLI 的万 3。实际迁移请核对原执行命令和生效值。",
-    "models 顶层对象是已训练模型的参考元数据。账户模型组合读取 accounts.*.models。",
-    "示例数值只用于演示结构，不代表生产参数：生产账户的 buffer_exit_n、费率与腿权重以私有 configs/strategy.json 为准，复制本文件前必须逐项核对。"
+    "本文件是纯占位示例：所有数值、日期、路径、模型标签均为虚构，不代表任何生产参数。",
+    "复制为 configs/strategy.json 后必须逐项替换成自己的账户、模型标签与数据路径。",
+    "真实参数只写在 configs/strategy.json；该文件已被 .gitignore 排除，永远不要提交。",
+    "models 顶层对象仅演示结构，账户的模型组合以 accounts.*.models 为准。"
   ],
-  "price_path": "dataset/processed/unified_daily_panel.parquet",
-  "live_store_root": "dataset/cache/live",
+  "price_path": "dataset/processed/example_panel.parquet",
+  "live_store_root": "dataset/cache/example_live",
   "prediction": {
-    "track_start": "2026-07-07",
+    "track_start": "2020-01-01",
     "checkpoint_models": [
-      "dlin_price52",
-      "dlin_micro12",
-      "cv_ridge",
-      "gdcn"
+      "model_a",
+      "model_b",
+      "model_c",
+      "model_d"
     ],
-    "extra_models": [
-      "lgbm_new"
-    ]
+    "extra_models": []
   },
   "regime": {
-    "csv": "dataset/input/market_regime.csv",
+    "csv": "dataset/input/example_regime.csv",
     "defense_score": null,
     "danger_ratio": 0.8,
     "recovery_steps": 3
   },
   "outputs": {
-    "size_panel": "dataset/processed/v2/factor_panel_106f_cur1500_static_20261124.parquet",
-    "ff5_panel": "dataset/processed/v2/ff5_factors_v2_close.parquet",
-    "account_monitor": "reports/monitor/account_style.csv",
-    "risk_snapshot": "reports/monitor/risk_snapshot.csv",
+    "size_panel": "dataset/processed/example_size_panel.parquet",
+    "ff5_panel": "dataset/processed/example_ff5_panel.parquet",
+    "account_monitor": "reports/example/account_style.csv",
+    "risk_snapshot": "reports/example/risk_snapshot.csv",
     "website_dir": "website",
-    "regime_plot": "reports/pics/market_regime.png"
+    "regime_plot": "reports/example/market_regime.png"
   }
 }
