@@ -62,6 +62,9 @@ def main() -> None:
                         choices=("trio", "quad"),
                         help="legacy model alias; the selected account supplies the models")
     args = parser.parse_args()
+    if args.models is not None:
+        parser.error("--models is no longer supported: the account selected by --strategy "
+                     "supplies its models in configs/strategy.json")
 
     cfg = load_live_strategy()
     acc = cfg.account(args.strategy)
@@ -94,14 +97,14 @@ def main() -> None:
         tuple(_override(args.buy_slippage_bps, costs.buy_slippage_bps)),
         _override(args.sell_slippage_bps, costs.sell_slippage_bps),
         _override(args.cash_ratio, costs.cash_ratio),
-        buffer_exit_n=args.buffer_exit_n or acc.buffer_exit_n,
-        buffer_mode=args.buffer_mode or acc.buffer_mode,
+        buffer_exit_n=_override(args.buffer_exit_n, acc.buffer_exit_n),
+        buffer_mode=_override(args.buffer_mode, acc.buffer_mode),
         leg_weights=acc.leg_weights,
         tier1_only=_override(args.tier1_only, acc.tier1_only),
         regime_csv_path=str(args.regime_csv or regime.csv) if defense_score is not None else "",
         regime_defense_score=defense_score,
-        regime_danger_ratio=args.regime_danger_ratio or regime.danger_ratio,
-        regime_recovery_steps=args.regime_recovery_steps or regime.recovery_steps,
+        regime_danger_ratio=_override(args.regime_danger_ratio, regime.danger_ratio),
+        regime_recovery_steps=_override(args.regime_recovery_steps, regime.recovery_steps),
         models=acc.models,
         dividend_path=args.dividend_path or cfg.dividend_path,
         timing_csv=timing_csv,

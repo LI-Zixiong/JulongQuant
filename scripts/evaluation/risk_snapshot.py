@@ -8,6 +8,8 @@ Newey-West 标准误，窗口 = 最近 250 个共同交易日。
 """
 from __future__ import annotations
 
+import argparse
+
 import numpy as np
 import pandas as pd
 from scipy import stats as st
@@ -32,7 +34,11 @@ def regress(y: np.ndarray, X: np.ndarray) -> dict[str, float]:
     return out
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Rolling window FF5 risk snapshot")
+    parser.add_argument("--window", type=int, default=WINDOW,
+                        help=f"rolling lookback in trading days (default {WINDOW})")
+    args = parser.parse_args(argv)
     cfg = load_live_strategy()
     ff5 = pd.read_parquet(cfg.outputs.ff5_panel)
     ff5.index = pd.to_datetime(ff5.index)
@@ -42,7 +48,7 @@ def main() -> None:
         acc = pd.read_parquet(d / "real_account_ew5d.parquet")
         acc["date"] = pd.to_datetime(acc["date"])
         ret = acc.set_index("date")["nav"].pct_change().dropna()
-        j = pd.concat([ret.rename("ret"), ff5[COLS]], axis=1).dropna().tail(WINDOW)
+        j = pd.concat([ret.rename("ret"), ff5[COLS]], axis=1).dropna().tail(args.window)
         if len(j) < 60:
             print(f"[warn] {name}: only {len(j)} overlapping days, skipped")
             continue

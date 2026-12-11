@@ -53,7 +53,7 @@ class LiveStrategyConfigTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"JULONG_STRATEGY_CONFIG": str(self.config_path)}),
             patch.object(sys, "argv", ["live_portfolio", "--strategy", "pro",
-                                       "--min-commission", "0", "--models", "trio"]),
+                                       "--min-commission", "0"]),
             patch.object(live_portfolio, "build_ledger", return_value=result) as build,
         ):
             live_portfolio.main()
@@ -62,3 +62,35 @@ class LiveStrategyConfigTests(unittest.TestCase):
         self.assertEqual(kwargs["buffer_exit_n"], 87)
         self.assertEqual(kwargs["models"], tuple(self.config["accounts"]["JLQ-4.1-Pro"]["models"]))
         self.assertIsNone(kwargs["veto_path"])
+
+    def test_models_alias_is_rejected(self):
+        self.write_config()
+        with (
+            patch.dict(os.environ, {"JULONG_STRATEGY_CONFIG": str(self.config_path)}),
+            patch.object(sys, "argv", ["live_portfolio", "--strategy", "pro",
+                                       "--models", "trio"]),
+            patch.object(live_portfolio, "build_ledger") as build,
+        ):
+            with self.assertRaises(SystemExit) as raised:
+                live_portfolio.main()
+        self.assertEqual(raised.exception.code, 2)
+        build.assert_not_called()
+
+    def test_explicit_zero_buffer_exit_overrides_config(self):
+        self.config["accounts"]["JLQ-4.1-Pro"]["buffer_exit_n"] = 87
+        self.write_config()
+        result = {
+            "daily_account": pd.DataFrame(
+                {"nav": [1.0], "equity": [200_000.0], "n_positions": [0]},
+                index=pd.to_datetime(["2026-07-20"]),
+            ),
+            "summary": {"total_friction_cost": 0.0},
+        }
+        with (
+            patch.dict(os.environ, {"JULONG_STRATEGY_CONFIG": str(self.config_path)}),
+            patch.object(sys, "argv", ["live_portfolio", "--strategy", "pro",
+                                       "--buffer-exit-n", "0"]),
+            patch.object(live_portfolio, "build_ledger", return_value=result) as build,
+        ):
+            live_portfolio.main()
+        self.assertEqual(build.call_args.kwargs["buffer_exit_n"], 0)

@@ -105,7 +105,8 @@
   "notes": [
     "本文件是配置示例。实际策略填写在 configs/strategy.json 并保持私有。",
     "示例佣金沿用重构前账本 CLI 的万 3。实际迁移请核对原执行命令和生效值。",
-    "models 顶层对象是已训练模型的参考元数据。账户模型组合读取 accounts.*.models。"
+    "models 顶层对象是已训练模型的参考元数据。账户模型组合读取 accounts.*.models。",
+    "示例数值只用于演示结构，不代表生产参数：生产账户的 buffer_exit_n、费率与腿权重以私有 configs/strategy.json 为准，复制本文件前必须逐项核对。"
   ],
   "price_path": "dataset/processed/unified_daily_panel.parquet",
   "live_store_root": "dataset/cache/live",

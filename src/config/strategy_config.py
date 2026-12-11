@@ -13,7 +13,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-DEFAULT_PATH = Path("configs/strategy.json")
+DEFAULT_PATH = Path(__file__).resolve().parents[2] / "configs" / "strategy.json"
 ENV_VAR = "JULONG_STRATEGY_CONFIG"
 
 
