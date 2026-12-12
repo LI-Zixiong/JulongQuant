@@ -16,6 +16,10 @@ from src.config.paths import DEFAULT_LIVE_STORE
 from src.config.write_guard import guard_write
 from src.pipeline.account_prices import load_prices
 from src.pipeline.live_store import LiveStore
+from src.pipeline.prediction_coverage import (
+    PredictionCoverageError,
+    coverage_gaps,
+)
 from src.portfolio.live_scores import MODELS, apply_price_veto, load_live_predictions
 
 
@@ -62,6 +66,7 @@ def _website_ledger_tables(
 
     daily = pd.concat([
         result["daily_equity"], result["daily_cash"], result["daily_market_value"],
+        result["daily_dividend_receivable"],
         result["daily_n_positions"], result["daily_n_buys"], result["daily_n_sells"],
         result["daily_filtered"].rename("blocked_buys"),
         result["daily_blocked_sells"].rename("blocked_sells"),
@@ -102,7 +107,11 @@ def _website_ledger_tables(
         unrealized = snapshots.groupby("date")["unrealized_pnl"].sum()
         daily = daily.merge(unrealized.rename("unrealized_pnl"), left_on="date", right_index=True, how="left")
         daily["unrealized_pnl"] = daily["unrealized_pnl"].fillna(0.0)
-    orders = pd.DataFrame(columns=["date", "stock_id", "side", "shares", "status", "reason"])
+    orders = result.get("order_log")
+    if orders is None or len(orders) == 0:
+        orders = pd.DataFrame(columns=["date", "stock_id", "side", "shares", "status", "reason"])
+    else:
+        orders = orders.copy()
     return daily, trades, orders
 
 
@@ -146,9 +155,18 @@ def build_ledger(
     prices = load_prices(price_path, start, store=store)
     if end is not None:
         prices = prices[prices["time"] <= end].copy()
+    # Check model coverage on the exact calendar the ledger will trade, so a
+    # missing model-day names the offending model instead of surfacing only as
+    # a date mismatch after scores are merged.  Research callers that bypass
+    # the live store keep their existing explicit-exit semantics.
+    price_days = pd.DatetimeIndex(prices["time"]).normalize().unique()
+    if store is not None:
+        coverage = coverage_gaps(Path(exp_dir), tuple(models), list(price_days))
+        if coverage:
+            raise PredictionCoverageError(
+                coverage, price_days[0], price_days[-1], Path(exp_dir))
     # Only the live publisher requires a full signal for every price date.
     # Research callers of run_real_backtest can still request an explicit exit.
-    price_days = pd.DatetimeIndex(prices["time"]).normalize().unique()
     score_days = pd.DatetimeIndex(scores["time"]).normalize().unique()
     gaps = price_days.symmetric_difference(score_days)
     if len(gaps):
@@ -226,10 +244,26 @@ def build_ledger(
             "lot_size": int(config.lot_size),
         },
     })
+    dividend_log = result.get("dividend_ledger")
+    if dividend_log is None:
+        dividend_log = pd.DataFrame(columns=[
+            "ex_date", "stock_id", "record_date", "pay_date", "position_id",
+            "shares", "cash_div", "cash_div_tax", "stk_div", "status",
+            "paid_date", "amount",
+        ])
+    reconciliation = summary.get("dividend_reconciliation", {})
+    open_amount = float(reconciliation.get("open_amount", 0.0))
+    if open_amount > 0.005:
+        print(
+            f"  [warn] {open_amount:.2f} dividends receivable at the cutoff "
+            f"over {reconciliation.get('open_events', 0)} event(s); "
+            "equity includes them, cash does not yet",
+            flush=True,
+        )
     for name in ("real_account_ew5d.parquet", "real_returns_ew5d.parquet",
                  "real_positions_ew5d.parquet", "real_trades_ew5d.parquet",
-                 "real_orders_ew5d.parquet", "real_scores_ew5d.parquet",
-                 "real_summary_ew5d.json"):
+                 "real_orders_ew5d.parquet", "real_dividends_ew5d.parquet",
+                 "real_scores_ew5d.parquet", "real_summary_ew5d.json"):
         guard_write(output_dir / name, purpose="account ledger", allow=True)
     _atomic_parquet(account, output_dir / "real_account_ew5d.parquet")
     _atomic_parquet(result["daily_returns"].rename("strategy_return").reset_index(),
@@ -237,6 +271,7 @@ def build_ledger(
     _atomic_parquet(result["position_snapshots"], output_dir / "real_positions_ew5d.parquet")
     _atomic_parquet(trades, output_dir / "real_trades_ew5d.parquet")
     _atomic_parquet(orders, output_dir / "real_orders_ew5d.parquet")
+    _atomic_parquet(dividend_log, output_dir / "real_dividends_ew5d.parquet")
     _atomic_parquet(scores, output_dir / "real_scores_ew5d.parquet")
     _atomic_json(summary, output_dir / "real_summary_ew5d.json")
     timing_cols = [c for c in ("target_ratio", "capped_ratio", "realized_ratio",
@@ -247,5 +282,6 @@ def build_ledger(
     result["daily_account"] = account.set_index("date")
     result["trade_log"] = trades
     result["order_log"] = orders
+    result["dividend_log"] = dividend_log
     result["summary"] = summary
     return result

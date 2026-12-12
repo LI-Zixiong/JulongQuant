@@ -31,9 +31,9 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 import pandas as pd
@@ -762,6 +762,46 @@ def run_downstream_refresh(
 # ---------------------------------------------------------------------------
 
 
+def _ensure_prediction_coverage(
+    exp_dir: Path,
+    models: tuple[str, ...],
+    end_date: pd.Timestamp,
+    store_root: Path,
+    backfill: Callable[[], object] | None = None,
+) -> dict[str, object]:
+    """Every model used by an account must have scores on the new trading day.
+
+    ``live_scores`` joins models with ``how="inner"`` and only warns about
+    dropped dates, so a model that failed to score one day silently liquidates
+    that leg at the next open.  Retroactively score the missing days once;
+    still-incomplete coverage fails the update instead of publishing it.
+    """
+    from src.pipeline.prediction_coverage import (  # local: keep import cost out
+        PredictionCoverageError,
+        ensure_coverage,
+    )
+
+    try:
+        info = ensure_coverage(
+            exp_dir, models, end_date, end_date, store_root=store_root,
+        )
+    except PredictionCoverageError as exc:
+        print(f"  [warn] {exc}", flush=True)
+        if backfill is None:
+            raise
+        print("  retrying prediction generation for the missing day", flush=True)
+        backfill()
+        info = ensure_coverage(
+            exp_dir, models, end_date, end_date, store_root=store_root,
+        )
+    print(
+        f"  [ok] prediction coverage {info['first_date']}..{info['last_date']} "
+        f"for {len(models)} model(s)",
+        flush=True,
+    )
+    return info
+
+
 def update_live_store_v2(
     *,
     store_root: Path,
@@ -773,9 +813,12 @@ def update_live_store_v2(
     skip_predict: bool,
     weekly: bool,
     force_downstream: bool = False,
+    coverage_models: tuple[str, ...] = (),
 ) -> dict[str, object]:
     t = StepTimer(label="update total")
+    started_at = datetime.now(timezone.utc)
     store = LiveStore(store_root)
+    coverage_info: dict[str, object] | None = None
     if not store.exists():
         raise FileNotFoundError(
             f"Live store not initialized: {store_root}. Run --bootstrap first.")
@@ -803,6 +846,10 @@ def update_live_store_v2(
             store, exp_dir, dry_run, today, skip_predict,
         )
         t.done()
+        _finalize_publish(
+            store, exp_dir, started_at=started_at, coverage_info=None,
+            coverage_models=(), postprocess_ok=True,
+        )
         return {
             "updated": False,
             "downstream": True,
@@ -934,7 +981,22 @@ def update_live_store_v2(
         tail_dates = sorted(pd.Timestamp(v) for v in factor_tail["time"].unique())
         checkpoint = _refresh_predictions(exp_dir, factor_df, tail_dates, min(factor_dates))
         t.step(f"predictions + checkpoint ({checkpoint.name})")
+        if not dry_run and coverage_models:
+            coverage_info = _ensure_prediction_coverage(
+                exp_dir, coverage_models, pd.Timestamp(today), store_root,
+                lambda: _refresh_predictions(
+                    exp_dir, factor_df, tail_dates, min(factor_dates)),
+            )
     else:
+        if not dry_run and coverage_models:
+            factor_tail = store.read("factor_panel", tail_dates=60)
+            retry_dates = sorted(
+                pd.Timestamp(v) for v in factor_tail["time"].unique())
+            coverage_info = _ensure_prediction_coverage(
+                exp_dir, coverage_models, pd.Timestamp(today), store_root,
+                lambda: _refresh_predictions(
+                    exp_dir, factor_tail, retry_dates, retry_dates[-1]),
+            )
         print("--skip-predict: predictions not run", flush=True)
 
     if not dry_run and not weekly:
@@ -945,17 +1007,26 @@ def update_live_store_v2(
             print(f"  [warn] index update failed (non-critical): {exc}",
                   flush=True)
         postprocess_ok = False
+        postprocess_error: str | None = None
         try:
             run_postprocess()
             postprocess_ok = True
             t.step("downstream postprocess (regime + ledger + website)")
         except Exception as exc:  # noqa: BLE001 - data is already committed
+            postprocess_error = str(exc)
             print(f"  [error] postprocess failed AFTER generation commit: {exc}", flush=True)
             print("  [error] store data is current but ledgers/website are stale; rerun postprocess",
                   flush=True)
     else:
         postprocess_ok = None
+        postprocess_error = None
     t.done()
+    if not dry_run and not weekly:
+        _finalize_publish(
+            store, exp_dir, started_at=started_at, coverage_info=coverage_info,
+            coverage_models=coverage_models, postprocess_ok=postprocess_ok,
+            error=postprocess_error,
+        )
     return {
         "updated": True,
         "postprocess_ok": postprocess_ok,
@@ -1056,6 +1127,66 @@ def run_postprocess() -> None:
                 [py, "-m", "scripts.evaluation.risk_snapshot"])
 
 
+def _finalize_publish(
+    store: LiveStore,
+    exp_dir: Path,
+    *,
+    started_at: datetime,
+    coverage_info: dict[str, object] | None,
+    coverage_models: tuple[str, ...],
+    postprocess_ok: bool | None,
+    error: str | None = None,
+) -> Path:
+    """Record provenance and fail the run when the website lags the store."""
+    from src.pipeline.run_manifest import (
+        WebsiteStaleError,
+        assert_website_fresh,
+        build_run_manifest,
+        write_manifest,
+    )
+
+    cfg = load_live_strategy()
+    website_dir = PROJECT_ROOT / cfg.outputs.website_dir
+    failure = error
+    ok = bool(postprocess_ok)
+    latest = store.latest_date("base_panel")
+    if ok and latest is not None:
+        try:
+            assert_website_fresh(website_dir, latest)
+        except WebsiteStaleError as exc:
+            ok = False
+            failure = str(exc)
+            print(f"  [error] {exc}", flush=True)
+    coverage: dict[str, dict[str, object]] = {}
+    if coverage_info:
+        first = pd.Timestamp(coverage_info.get("first_date")).strftime("%Y-%m-%d")
+        last = pd.Timestamp(coverage_info.get("last_date")).strftime("%Y-%m-%d")
+        for model in coverage_models:
+            coverage[model] = {"first_date": first, "last_date": last}
+    payload = build_run_manifest(
+        store_root=store.root,
+        exp_dir=exp_dir,
+        config_path=PROJECT_ROOT / "configs" / "strategy.json",
+        website_dir=website_dir,
+        expected_date=latest if latest is not None else pd.Timestamp.today(),
+        started_at=started_at,
+        finished_at=datetime.now(timezone.utc),
+        coverage=coverage,
+        generation=store.pointer().generation,
+        watermarks={
+            "base_panel": str(store.latest_date("base_panel")),
+            "factor_panel": str(store.latest_date("factor_panel")),
+        },
+        postprocess_ok=ok,
+        error=failure,
+    )
+    path = write_manifest(payload)
+    print(f"  [ok] run manifest: {path}", flush=True)
+    if not ok:
+        raise RuntimeError(failure or "postprocess failed after store commit")
+    return path
+
+
 def main(argv: Sequence[str] | None = None) -> dict[str, object] | None:
     args = _parser().parse_args(argv)
     live_run = not (args.bootstrap or args.dry_run or args.weekly)
@@ -1090,6 +1221,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object] | None:
             v2_root / "factor_panel_106f_cur1500_static.parquet",
             RAW,
         )
+    coverage_models: tuple[str, ...] = ()
+    if strategy is not None:
+        coverage_models = tuple(sorted({
+            model
+            for account in strategy.accounts.values()
+            for model in account.models
+        }))
     return update_live_store_v2(
         store_root=store_root,
         financial_out=financial_out,
@@ -1100,6 +1238,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, object] | None:
         skip_predict=args.skip_predict,
         weekly=args.weekly,
         force_downstream=args.force_downstream,
+        coverage_models=coverage_models,
     )
 
 

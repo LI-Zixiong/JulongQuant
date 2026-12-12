@@ -544,7 +544,8 @@ def _build_buy_targets(
     industry_map: dict[str, str] | None = None,
     carry_ids: dict[pd.Timestamp, set[str]] | None = None,
     hold_only: set[pd.Timestamp] | None = None,
-) -> tuple[dict[str, dict[str, Any]], int]:
+    reject_log: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, dict[str, Any]], int, int, int]:
     """
     Build today's buy targets from signal predictions (before selling).
 
@@ -572,6 +573,13 @@ def _build_buy_targets(
     n_lot_skipped = 0
     n_backfilled = 0
     held_ids = {str(pos["stock_id"]) for pos in positions}
+
+    def _reject(sid: str, reason: str) -> None:
+        if reject_log is not None:
+            reject_log.append({
+                "date": current_date, "stock_id": str(sid), "side": "BUY",
+                "shares": 0, "status": "blocked", "reason": reason,
+            })
 
     for signal_date, target_exit_date, day_pred in entry_signals.get(current_date, []):
         ranked = day_pred[[stock_col, config.pred_col]].copy()
@@ -639,31 +647,34 @@ def _build_buy_targets(
             row = today_px.get(sid)
             if row is None:
                 n_filtered += 1
+                _reject(sid, "no_quote")
                 continue
             close_px = row.get("close")
             pre_close = row.get("pre_close")
             if not _is_finite_positive(close_px) or not _is_finite_positive(pre_close):
                 n_filtered += 1
+                _reject(sid, "bad_quote")
                 continue
             pred_row = pred_lookup.get(sid)
             if pred_row is None:
+                _reject(sid, "missing_score")
                 continue
             # Already-held stocks: block_buy only if suspended.  Limit-up on a
             # held stock does NOT change its membership; it just means "can't
             # increase position today", handled by the executor.
-            blk = False
-            if not is_held.get(sid, False):
-                row_dict = dict(row)
-                if config.skip_suspended and _row_is_suspended(row_dict, price_cols):
-                    blk = True
-                elif config.block_limit_up_buy and _is_close_limit_up(
-                    row_dict, sid, price_cols
-                ):
-                    blk = True
-            elif config.skip_suspended and _row_is_suspended(dict(row), price_cols):
-                blk = True  # suspension affects everyone
-            if blk and not is_held.get(sid, False):
+            row_dict = dict(row)
+            blk_reason = ""
+            if config.skip_suspended and _row_is_suspended(row_dict, price_cols):
+                blk_reason = "suspended"  # suspension affects everyone
+            elif (
+                not is_held.get(sid, False)
+                and config.block_limit_up_buy
+                and _is_close_limit_up(row_dict, sid, price_cols)
+            ):
+                blk_reason = "limit_up"
+            if blk_reason and not is_held.get(sid, False):
                 n_filtered += 1
+                _reject(sid, blk_reason)
                 continue
             rows.append({
                 "stock_id": sid,
@@ -711,6 +722,8 @@ def _build_buy_targets(
                 and mn > config.max_position_ratio * deployable
             }
             if overweight:
+                for sid in overweight:
+                    _reject(sid, "lot_overweight")
                 stocks_df = stocks_df[
                     ~stocks_df["stock_id"].isin(overweight)
                 ].copy()
@@ -788,6 +801,7 @@ def _build_buy_targets(
                     ind = industry_map.get(plan["stock_id"], "UNKNOWN")
                     current = ind_spent.get(ind, 0.0)
                     if current + plan["entry_gross"] > cap_amount + 1e-9:
+                        _reject(plan["stock_id"], "industry_cap")
                         continue
                     ind_spent[ind] = current + plan["entry_gross"]
                     kept.append(plan)
@@ -857,7 +871,8 @@ def run_real_backtest(
     dict with:
       daily_returns, daily_nav, daily_equity, daily_cash, daily_market_value,
       daily_n_positions, daily_n_buys, daily_n_sells, daily_capital_used,
-      daily_filtered, daily_blocked_sells, trade_log, position_snapshots, summary.
+      daily_filtered, daily_blocked_sells, trade_log, position_snapshots, order_log,
+      summary.  ``order_log`` has one row per blocked decision with ``reason``.
     """
     if config is None:
         config = RealBacktestConfig()
@@ -1031,6 +1046,7 @@ def run_real_backtest(
     equity_by_date: dict[pd.Timestamp, float] = {}
     cash_by_date: dict[pd.Timestamp, float] = {}
     mv_by_date: dict[pd.Timestamp, float] = {}
+    receivable_by_date: dict[pd.Timestamp, float] = {}
     n_pos_by_date: dict[pd.Timestamp, int] = {}
     n_buy_by_date: dict[pd.Timestamp, int] = {}
     n_sell_by_date: dict[pd.Timestamp, int] = {}
@@ -1052,6 +1068,13 @@ def run_real_backtest(
 
     trade_log: list[dict[str, Any]] = []
     position_snapshots: list[dict[str, Any]] = []
+    order_log: list[dict[str, Any]] = []
+
+    def _log_reject(sid: str, side: str, shares: int, reason: str) -> None:
+        order_log.append({
+            "date": current_date, "stock_id": str(sid), "side": side,
+            "shares": int(shares), "status": "blocked", "reason": reason,
+        })
 
     div_by_ex: dict[pd.Timestamp, list[dict[str, Any]]] = {}
     if dividends is not None and len(dividends) > 0:
@@ -1065,7 +1088,8 @@ def run_real_backtest(
     div_receivable = 0.0
     div_cash_total = 0.0
     div_events = 0
-    pending_payouts: list[tuple[pd.Timestamp, float]] = []
+    pending_payouts: list[dict[str, Any]] = []
+    dividend_ledger: list[dict[str, Any]] = []
 
     last_entry_date = max(entry_signals) if entry_signals else None
 
@@ -1152,14 +1176,16 @@ def run_real_backtest(
         # Dividends: cash-div accrues on the ex-date (kept as receivable so the
         # ex-price gap does not look like a loss) and becomes usable on pay-date.
         if pending_payouts:
-            _still: list[tuple[pd.Timestamp, float]] = []
-            for _pay, _amt in pending_payouts:
+            _still: list[dict[str, Any]] = []
+            for _payout in pending_payouts:
+                _pay = _payout["pay_date"]
                 if _pay is not None and _pay <= current_date:
-                    cash += _amt
-                    div_cash_total += _amt
-                    div_receivable -= _amt
+                    cash += _payout["amount"]
+                    div_cash_total += _payout["amount"]
+                    div_receivable -= _payout["amount"]
+                    _payout["event"].update(status="paid", paid_date=current_date)
                 else:
-                    _still.append((_pay, _amt))
+                    _still.append(_payout)
             pending_payouts = _still
         for _ev in div_by_ex.get(current_date, []):
             _code = str(_ev.get("stock_id", ""))
@@ -1171,6 +1197,7 @@ def run_real_backtest(
                     continue
                 _units = float(_pos["shares"])
                 _cash_div = float(_ev.get("cash_div_tax") or 0.0) * _units
+                _stk = float(_ev.get("stk_div") or 0.0)
                 if _cash_div > 0:
                     if os.environ.get("JULONG_DIV_DEBUG") == "1":
                         print(f"[DIV] {current_date.date()} {_code} units={_units:.0f} "
@@ -1178,14 +1205,30 @@ def run_real_backtest(
                               f"pay={_ev.get('pay_date')}")
                     div_receivable += _cash_div
                     div_events += 1
+                    _pos["dividend_income"] = (
+                        float(_pos.get("dividend_income", 0.0)) + _cash_div)
                     _pay = _ev.get("pay_date")
-                    if _pay is not None and not pd.isna(_pay):
-                        pending_payouts.append((pd.Timestamp(_pay), _cash_div))
+                    _has_pay = _pay is not None and not pd.isna(_pay)
+                    _event = {
+                        "ex_date": current_date, "stock_id": _code,
+                        "record_date": _record, "pay_date": _pay,
+                        "position_id": _pos["position_id"], "shares": _units,
+                        "cash_div": _cash_div,
+                        "cash_div_tax": float(_ev.get("cash_div_tax") or 0.0),
+                        "stk_div": _stk,
+                        "status": "receivable" if _has_pay else "paid",
+                        "paid_date": pd.NaT if _has_pay else current_date,
+                        "amount": _cash_div,
+                    }
+                    dividend_ledger.append(_event)
+                    if _has_pay:
+                        pending_payouts.append(
+                            {"pay_date": pd.Timestamp(_pay), "amount": _cash_div,
+                             "event": _event})
                     else:
                         cash += _cash_div
                         div_cash_total += _cash_div
                         div_receivable -= _cash_div
-                _stk = float(_ev.get("stk_div") or 0.0)
                 if _stk > 0:
                     _pos["shares"] = int(round(_units * (1.0 + _stk)))
 
@@ -1223,6 +1266,7 @@ def run_real_backtest(
             current_date, entry_signals, today_px, positions, cash,
             config, stock_col, price_cols, cash_ratio_override=cash_ratio_current,
             industry_map=industry_map, carry_ids=carry_ids, hold_only=hold_only,
+            reject_log=order_log,
         )
         n_filtered += n_filtered_today
 
@@ -1280,6 +1324,7 @@ def run_real_backtest(
                     # still needs the same executability checks as a new buy:
                     # you cannot add at a limit-up print or while suspended.
                     if _add_blocked_by_price(dict(row), sid, config, price_cols):
+                        _log_reject(sid, "BUY", delta_shares, "add_blocked_price")
                         delta_shares = 0
 
                 if delta_shares > 0:
@@ -1287,6 +1332,7 @@ def run_real_backtest(
                     buy_slip = config.buy_slippage_bps.get(target["bin"], 0.0) / 10000.0
                     px = raw_px * (1.0 + buy_slip)
                     # Need more: buy delta lots at buy commission (万3)
+                    requested_add = delta_shares
                     remaining_turnover = turnover_limit - gross_buy_today - gross_sell_today
                     delta_shares = _shares_within_turnover(
                         delta_shares, px,
@@ -1294,9 +1340,11 @@ def run_real_backtest(
                     )
                     if delta_shares == 0:
                         n_turnover_deferred += 1
+                        _log_reject(sid, "BUY", requested_add, "turnover_limit")
                     elif delta_shares < min_shares:
                         # Min-order rule (STAR 688): cannot top up below min.
                         delta_shares = 0
+                        _log_reject(sid, "BUY", requested_add, "below_min_order")
                     else:
                         delta_gross = delta_shares * px
                         delta_fee = _commission(delta_gross, config)
@@ -1327,17 +1375,25 @@ def run_real_backtest(
                             "bin": target["bin"], "rank_pct": target["rank_pct"],
                             "score": target["score"],
                         })
+                    elif delta_shares > 0:
+                        _log_reject(sid, "BUY", delta_shares, "insufficient_cash")
                 elif delta_shares < 0:
                     # Need fewer: sell excess (sell slip applied)
+                    can_reduce_reason = ""
                     can_reduce = row is not None and _is_finite_positive(row.get("close"))
-                    if can_reduce and config.skip_suspended and _row_is_suspended(row, price_cols):
+                    if not can_reduce:
+                        can_reduce_reason = "no_quote"
+                    elif config.skip_suspended and _row_is_suspended(row, price_cols):
                         can_reduce = False
-                    if can_reduce and config.block_limit_down_sell and _is_close_limit_down(row, sid, price_cols):
+                        can_reduce_reason = "suspended"
+                    elif config.block_limit_down_sell and _is_close_limit_down(row, sid, price_cols):
                         can_reduce = False
+                        can_reduce_reason = "limit_down"
 
                     if not can_reduce:
                         pos["delayed_exit_days"] = int(pos.get("delayed_exit_days", 0)) + 1
                         n_blocked_sells += 1
+                        _log_reject(sid, "SELL", -int(delta_shares), can_reduce_reason)
                         blocked_notional_today += abs(float(delta_shares)) * float(
                             row.get("close") if row is not None else pos.get("last_price", 0.0) or 0.0
                         )
@@ -1351,12 +1407,14 @@ def run_real_backtest(
                         )
                         if excess_shares == 0:
                             n_turnover_deferred += 1
+                            _log_reject(sid, "SELL", -int(delta_shares), "turnover_limit")
                             can_reduce = False
                             still_holding.append(pos)
                             del buy_targets[sid]
                             continue
                         if excess_shares < min_shares:
                             # Min-order rule (STAR 688): cannot trim below min.
+                            _log_reject(sid, "SELL", -int(delta_shares), "below_min_order")
                             still_holding.append(pos)
                             del buy_targets[sid]
                             continue
@@ -1366,11 +1424,14 @@ def run_real_backtest(
                         fraction = excess_shares / old_shares
                         allocated_entry = pos["entry_gross"] * fraction
                         allocated_buy_fee = pos["buy_fee"] * fraction
+                        div_share = float(pos.get("dividend_income", 0.0)) * fraction
                         cash += gross_sell - sell_fee
                         pos["shares"] -= excess_shares
                         pos["lots"] = _to_lots(pos["shares"], config.lot_size)
                         pos["entry_gross"] -= allocated_entry
                         pos["buy_fee"] -= allocated_buy_fee
+                        pos["dividend_income"] = float(
+                            pos.get("dividend_income", 0.0)) - div_share
                         n_sells += 1
                         gross_sell_today += gross_sell
                         trade_log.append({
@@ -1383,9 +1444,12 @@ def run_real_backtest(
                             "signal_date": pos["signal_date"], "entry_date": pos["entry_date"],
                             "target_exit_date": pos["target_exit_date"],
                             "delayed_exit_days": pos.get("delayed_exit_days", 0),
-                            "realized_pnl": gross_sell - allocated_entry - allocated_buy_fee - sell_fee,
+                            "dividend_income": div_share,
+                            "realized_pnl": (gross_sell - allocated_entry
+                                             - allocated_buy_fee - sell_fee + div_share),
                             "return_on_gross": (
-                                (gross_sell - allocated_entry - allocated_buy_fee - sell_fee) / allocated_entry
+                                (gross_sell - allocated_entry - allocated_buy_fee
+                                 - sell_fee + div_share) / allocated_entry
                                 if allocated_entry > 0 else np.nan
                             ),
                         })
@@ -1403,16 +1467,22 @@ def run_real_backtest(
                 continue
 
             # ── Stock NOT in buy list: full sell ──
+            can_sell_reason = ""
             can_sell = row is not None and _is_finite_positive(row.get("close"))
-            if can_sell and config.skip_suspended and _row_is_suspended(row, price_cols):
+            if not can_sell:
+                can_sell_reason = "no_quote"
+            elif config.skip_suspended and _row_is_suspended(row, price_cols):
                 can_sell = False
-            if can_sell and config.block_limit_down_sell and _is_close_limit_down(row, sid, price_cols):
+                can_sell_reason = "suspended"
+            elif config.block_limit_down_sell and _is_close_limit_down(row, sid, price_cols):
                 can_sell = False
+                can_sell_reason = "limit_down"
 
             if not can_sell:
                 pos["delayed_exit_days"] = int(pos.get("delayed_exit_days", 0)) + 1
                 still_holding.append(pos)
                 n_blocked_sells += 1
+                _log_reject(sid, "SELL", int(pos["shares"]), can_sell_reason)
                 blocked_notional_today += float(pos["shares"]) * float(
                     row.get("close") if row is not None else pos.get("last_price", 0.0) or 0.0
                 )
@@ -1426,13 +1496,15 @@ def run_real_backtest(
                 # blockage.  Keep the position and retry on the next day.
                 still_holding.append(pos)
                 n_turnover_deferred += 1
+                _log_reject(sid, "SELL", int(pos["shares"]), "turnover_limit")
                 continue
             sell_commission = _commission(gross_sell, config)
             stamp_tax = gross_sell * config.stamp_tax_rate
             sell_fee = sell_commission + stamp_tax
             cash += gross_sell - sell_fee
 
-            realized_pnl = gross_sell - pos["entry_gross"] - pos["buy_fee"] - sell_fee
+            realized_pnl = (gross_sell - pos["entry_gross"] - pos["buy_fee"]
+                            - sell_fee + float(pos.get("dividend_income", 0.0)))
             n_sells += 1
             gross_sell_today += gross_sell
             trade_log.append({
@@ -1444,6 +1516,7 @@ def run_real_backtest(
                 "signal_date": pos["signal_date"], "entry_date": pos["entry_date"],
                 "target_exit_date": pos["target_exit_date"],
                 "delayed_exit_days": pos.get("delayed_exit_days", 0),
+                "dividend_income": float(pos.get("dividend_income", 0.0)),
                 "realized_pnl": realized_pnl,
                 "return_on_gross": realized_pnl / pos["entry_gross"] if pos["entry_gross"] > 0 else np.nan,
             })
@@ -1468,20 +1541,24 @@ def run_real_backtest(
             entry_gross = target.get("entry_gross", target["shares"] * entry_close)
             remaining_turnover = turnover_limit - gross_buy_today - gross_sell_today
             min_shares, _ = _board_lot_rule(config, sid)
+            requested_shares = int(target["shares"])
             actual_shares = _shares_within_turnover(
-                int(target["shares"]), float(entry_close),
+                requested_shares, float(entry_close),
                 remaining_turnover,
             )
             if actual_shares == 0:
                 n_turnover_deferred += 1
+                _log_reject(sid, "BUY", requested_shares, "turnover_limit")
                 continue
             if actual_shares < min_shares:
                 # Min-order rule (STAR 688): cannot open a position below min.
+                _log_reject(sid, "BUY", requested_shares, "below_min_order")
                 continue
             entry_gross = actual_shares * float(entry_close)
             buy_fee = _commission(entry_gross, config)
             cash_needed = entry_gross + buy_fee
             if cash_needed > cash + 1e-9:
+                _log_reject(sid, "BUY", actual_shares, "insufficient_cash")
                 continue
 
             cash -= cash_needed
@@ -1555,6 +1632,7 @@ def run_real_backtest(
                              if pos["shares"] > 0 else np.nan),
                 "unrealized_pnl": (pos["shares"] * mark_price
                                    - pos["entry_gross"] - pos["buy_fee"]),
+                "dividend_income": float(pos.get("dividend_income", 0.0)),
                 "score": pos.get("score"),
                 "rank_pct": pos.get("rank_pct"),
                 "selected_today": pos.get("signal_date") == current_date,
@@ -1565,6 +1643,7 @@ def run_real_backtest(
         equity_by_date[current_date] = equity
         cash_by_date[current_date] = cash
         mv_by_date[current_date] = market_value
+        receivable_by_date[current_date] = div_receivable
         n_pos_by_date[current_date] = len(positions)
         n_buy_by_date[current_date] = n_buys
         n_sell_by_date[current_date] = n_sells
@@ -1606,6 +1685,8 @@ def run_real_backtest(
     daily_cash.name = "cash"
     daily_market_value = pd.Series(mv_by_date).sort_index()
     daily_market_value.name = "market_value"
+    daily_dividend_receivable = pd.Series(receivable_by_date).sort_index()
+    daily_dividend_receivable.name = "dividend_receivable"
     daily_n_positions = pd.Series(n_pos_by_date).sort_index()
     daily_n_positions.name = "n_positions"
     daily_n_buys = pd.Series(n_buy_by_date).sort_index()
@@ -1637,6 +1718,29 @@ def run_real_backtest(
     summary["dividend_cash_total"] = float(div_cash_total)
     summary["dividend_receivable_end"] = float(div_receivable)
     summary["dividend_events"] = int(div_events)
+    div_ledger_df = pd.DataFrame(dividend_ledger)
+    if div_ledger_df.empty:
+        div_ledger_df = pd.DataFrame(columns=[
+            "ex_date", "stock_id", "record_date", "pay_date", "position_id",
+            "shares", "cash_div", "cash_div_tax", "stk_div", "status",
+            "paid_date", "amount",
+        ])
+    accrued = float(div_ledger_df["amount"].sum()) if len(div_ledger_df) else 0.0
+    open_events = div_ledger_df[div_ledger_df["status"] == "receivable"] \
+        if len(div_ledger_df) else div_ledger_df
+    summary["dividend_reconciliation"] = {
+        "events": int(len(div_ledger_df)),
+        "accrued": accrued,
+        "cash_paid": float(div_cash_total),
+        "receivable_end": float(div_receivable),
+        "open_events": int(len(open_events)),
+        "open_amount": float(open_events["amount"].sum()) if len(open_events) else 0.0,
+        "earliest_open_ex_date": (
+            str(pd.Timestamp(open_events["ex_date"].min()).date())
+            if len(open_events) else None
+        ),
+        "balanced": abs(accrued - div_cash_total - div_receivable) < 1e-6,
+    }
     summary["mean_n_positions"] = float(daily_n_positions.mean())
     summary["max_n_positions"] = int(daily_n_positions.max())
     summary["mean_n_buys"] = float(daily_n_buys.mean())
@@ -1694,12 +1798,24 @@ def run_real_backtest(
             totals > 0, position_snapshots_df["market_value"] / totals, 0.0
         )
 
+    order_log_df = pd.DataFrame(order_log)
+    if not order_log_df.empty:
+        order_log_df = order_log_df[["date", "stock_id", "side", "shares", "status", "reason"]]
+        order_log_df = order_log_df.sort_values(["date", "side", "stock_id"]).reset_index(drop=True)
+
+    summary["order_rows"] = int(len(order_log_df))
+    summary["blocked_by_reason"] = (
+        {str(k): int(v) for k, v in order_log_df["reason"].value_counts().items()}
+        if not order_log_df.empty else {}
+    )
+
     return {
         "daily_returns": daily_returns,
         "daily_nav": daily_nav,
         "daily_equity": daily_equity,
         "daily_cash": daily_cash,
         "daily_market_value": daily_market_value,
+        "daily_dividend_receivable": daily_dividend_receivable,
         "daily_n_positions": daily_n_positions,
         "daily_n_buys": daily_n_buys,
         "daily_n_sells": daily_n_sells,
@@ -1722,6 +1838,8 @@ def run_real_backtest(
         .rename(columns={"gross": "cost"}).reset_index(drop=True)
         if not trade_log_df.empty else pd.DataFrame(),
         "trade_log": trade_log_df,
+        "order_log": order_log_df,
+        "dividend_ledger": div_ledger_df,
         "position_snapshots": position_snapshots_df,
         "summary": summary,
     }
