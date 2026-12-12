@@ -146,6 +146,15 @@ def build_ledger(
     prices = load_prices(price_path, start, store=store)
     if end is not None:
         prices = prices[prices["time"] <= end].copy()
+    # Only the live publisher requires a full signal for every price date.
+    # Research callers of run_real_backtest can still request an explicit exit.
+    price_days = pd.DatetimeIndex(prices["time"]).normalize().unique()
+    score_days = pd.DatetimeIndex(scores["time"]).normalize().unique()
+    gaps = price_days.symmetric_difference(score_days)
+    if len(gaps):
+        raise ValueError(f"Price/signal date mismatch. Refusing publication: {gaps[:5].tolist()}")
+    if not np.isfinite(scores["ew_score"].to_numpy(dtype=float)).all():
+        raise ValueError("Non-finite combined scores. Refusing publication.")
     config = RealBacktestConfig(
         capital=capital, max_stocks=top_n, pred_col="ew_score",
         position_sizing="budget", cash_ratio=cash_ratio,
@@ -175,6 +184,26 @@ def build_ledger(
         if "stock_id" in dividends.columns:
             dividends["stock_id"] = dividends["stock_id"].astype(str).str.zfill(6)
     result = run_real_backtest(scores, prices, config=config, dividends=dividends)
+    # Detect partial model joins that otherwise look like voluntary sales.
+    # Review legitimate universe removals or suspensions before publishing.
+    snapshots = result["position_snapshots"]
+    if not snapshots.empty:
+        calendar = price_days.sort_values()
+        following = dict(zip(calendar[:-1], calendar[1:]))
+        prior = snapshots[["date", "stock_id"]].copy()
+        prior["time"] = prior["date"].map(following)
+        prior = prior.dropna(subset=["time"])
+        keys = ["time", "stock_id"]
+        gaps = pd.MultiIndex.from_frame(prior[keys]).difference(
+            pd.MultiIndex.from_frame(scores[keys])
+        )
+        if len(gaps):
+            affected = prices[prices["stock_id"].isin(gaps.get_level_values("stock_id"))]
+            gaps = gaps.intersection(pd.MultiIndex.from_frame(affected[keys]))
+            if len(gaps):
+                raise ValueError(
+                    f"Priced holdings without scores. Refusing publication: {gaps[:5].tolist()}"
+                )
     account, trades, orders = _website_ledger_tables(result, config)
     summary = dict(result["summary"])
     summary.update({

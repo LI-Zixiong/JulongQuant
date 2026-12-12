@@ -79,7 +79,7 @@ def main() -> None:
         if candidate.exists():
             veto_path = candidate
         else:
-            print(f"  [warn] configured veto prediction file missing: {candidate}", flush=True)
+            raise FileNotFoundError(f"Configured veto prediction file missing: {candidate}")
 
     timing_csv = args.timing_csv
     if timing_csv is None and cfg.timing.enabled:

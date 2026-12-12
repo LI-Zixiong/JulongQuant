@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from src.portfolio.scoring import smooth_predictions
@@ -28,6 +29,8 @@ def load_live_predictions(
     for model in models:
         path = exp_dir / f"predictions_live_{model}.parquet"
         part = read_live_prediction(path)
+        if not np.isfinite(part["y_pred"].to_numpy(dtype=float)).all():
+            raise ValueError(f"{model} has non-finite live scores")
         dup = int(part.duplicated(["time", "stock_id"]).sum())
         if dup:
             print(f"  [warn] {model}: {dup} duplicate (time, stock_id) rows kept last", flush=True)
@@ -102,14 +105,19 @@ def apply_price_veto(
     veto = read_veto_prediction(veto_path)
     veto = veto.drop_duplicates(["time", "stock_id"], keep="last")
     veto = veto.sort_values(["stock_id", "time"])
+    if not np.isfinite(veto["y_pred"].to_numpy(dtype=float)).all():
+        raise ValueError("Non-finite veto scores")
     if smooth_window > 1:
-        veto["y_pred"] = veto.groupby("stock_id")["y_pred"].transform(
-            lambda x: x.rolling(smooth_window, min_periods=1).mean()
-        )
+        veto = veto.reset_index(drop=True)
+        veto["y_pred"] = (veto.groupby("stock_id", sort=False)["y_pred"]
+                          .rolling(smooth_window, min_periods=1).mean().droplevel(0))
     merged = scores.merge(
         veto[["time", "stock_id", "y_pred"]].rename(columns={"y_pred": "_veto_score"}),
         on=["time", "stock_id"], how="left",
     )
+    missing_veto = merged["_veto_score"].isna()
+    if missing_veto.any():
+        raise ValueError(f"Missing veto predictions for {int(missing_veto.sum())} matched rows.")
     merged["_veto_rank"] = merged.groupby("time")["_veto_score"].rank(pct=True)
     blocked = merged["_veto_rank"] <= float(quantile)
     merged.loc[blocked, "ew_score"] = -1.0

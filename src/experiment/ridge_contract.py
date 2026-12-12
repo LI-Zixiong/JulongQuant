@@ -61,6 +61,8 @@ def validate_ridge_contract(weights_path: Path, contract_path: Path, columns: li
             f"missing ridge contract: {contract_path} (run temp/write_ridge_manifest.py)"
         )
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    if file_sha256(weights_path) != contract.get("weights_sha256"):
+        raise ValueError("Ridge weights hash missing or mismatched")
     if tuple(payload["features"]) != tuple(contract["features"]):
         raise ValueError(
             "ridge weights feature order drifted from contract: "

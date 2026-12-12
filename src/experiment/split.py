@@ -312,8 +312,8 @@ def split_panel_by_dates(
         train_df, valid_df, test_df = purge_cross_boundary_labels(
             train_df, valid_df, test_df,
             label_end_col=label_end_col,
-            valid_start=valid_dates[0] if len(valid_dates) else None,
-            test_start=test_dates[0] if len(test_dates) else None,
+            valid_start=pd.Timestamp(valid_start),
+            test_start=pd.Timestamp(test_start),
             last_price_date=(
                 pd.Timestamp(last_price_date) if last_price_date is not None
                 else all_dates[-1]

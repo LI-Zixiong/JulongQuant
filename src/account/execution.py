@@ -368,7 +368,7 @@ def _lambda_adjusted_shares(
         adjusted = int(np.floor(abs(delta_lots) * lambda_weight + 0.5))
         if adjusted == 0:
             return 0
-        return adjusted if delta_lots > 0 else -adjusted
+        return (adjusted if delta_lots > 0 else -adjusted) * lot_size
     adjusted = int(np.floor(abs(delta_shares) * lambda_weight + 0.5))
     if adjusted == 0:
         return 0
@@ -394,7 +394,15 @@ def _clean_price_frame(
     stock_col: str,
     config: RealBacktestConfig,
 ) -> tuple[pd.DataFrame, set[str]]:
-    prices = price_df.copy()
+    # Restrict the private copy and per-day row dictionaries to the
+    # fields actually consumed by the execution engine. Keep all aliases.
+    from src.pipeline.account_prices import OPTIONAL_PRICE_COLUMNS
+
+    keep = {
+        date_col, stock_col, "close", "pre_close", config.pre_close_col,
+        "limit_up", "limit_down", *OPTIONAL_PRICE_COLUMNS,
+    }
+    prices = price_df.loc[:, price_df.columns.isin(keep)].copy()
     prices[date_col] = pd.to_datetime(prices[date_col])
     prices[stock_col] = prices[stock_col].astype(str).str.strip().str.zfill(6)
 
@@ -1276,7 +1284,7 @@ def run_real_backtest(
 
                 if delta_shares > 0:
                     # Need more: buy delta lots (buy slip applied)
-                    buy_slip = config.buy_slippage_bps.get(target.get("bin", 2), 10) / 10000.0
+                    buy_slip = config.buy_slippage_bps.get(target["bin"], 0.0) / 10000.0
                     px = raw_px * (1.0 + buy_slip)
                     # Need more: buy delta lots at buy commission (万3)
                     remaining_turnover = turnover_limit - gross_buy_today - gross_sell_today
@@ -1314,10 +1322,10 @@ def run_real_backtest(
                             "lots": _to_lots(delta_shares, config.lot_size),
                             "price": px, "gross": delta_gross, "fee": delta_fee,
                             "cash_after": cash,
-                            "signal_date": pos["signal_date"], "entry_date": current_date,
+                            "signal_date": target["signal_date"], "entry_date": current_date,
                             "target_exit_date": target["target_exit_date"],
-                            "bin": pos["bin"], "rank_pct": pos["rank_pct"],
-                            "score": pos["score"],
+                            "bin": target["bin"], "rank_pct": target["rank_pct"],
+                            "score": target["score"],
                         })
                 elif delta_shares < 0:
                     # Need fewer: sell excess (sell slip applied)

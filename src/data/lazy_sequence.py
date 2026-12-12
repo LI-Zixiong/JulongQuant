@@ -181,14 +181,19 @@ def build_lazy_sequence_splits_from_frames(
     idx_store: dict[int, tuple[list[np.ndarray], list[np.ndarray]]] = {
         code: ([], []) for code in (0, 1, 2)
     }
+    # Count invalid rows once, then query windows by prefix sum.
+    invalid = np.empty(len(features), dtype=bool)
+    for offset in range(0, len(features), 32768):
+        block = slice(offset, offset + 32768)
+        invalid[block] = ~np.isfinite(features[block]).all(axis=1)
+    prefix = np.empty(len(invalid) + 1, dtype=np.int64)
+    prefix[0] = 0
+    np.cumsum(invalid, out=prefix[1:])
     for si in range(len(starts)):
         s, e = int(starts[si]), int(ends[si])
         if e - s < seq_len:
             continue
-        block = features[s:e]
-        wins = np.lib.stride_tricks.sliding_window_view(
-            block, seq_len, axis=0).transpose(0, 2, 1)
-        valid = np.isfinite(wins).all(axis=(1, 2))
+        valid = prefix[s + seq_len:e + 1] == prefix[s:e - seq_len + 1]
         end_rows = np.arange(s + seq_len - 1, e, dtype=np.int64)
         if require_target:
             valid &= np.isfinite(targets[end_rows])
