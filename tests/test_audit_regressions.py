@@ -3,7 +3,7 @@ import pandas as pd
 
 from src.backtest.bayes_blender import apply_online_gate
 from src.backtest.engine import TransactionCostConfig, run_backtest
-from src.backtest.portfolio import PortfolioConfig
+from src.portfolio.weights import PortfolioConfig
 from src.data.dataset_builder import PanelDatasetBuilder
 from src.experiment.split import split_panel_by_date_ratio
 

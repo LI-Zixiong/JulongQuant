@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from src.backtest.real_backtest import RealBacktestConfig, run_real_backtest
+from src.account.execution import RealBacktestConfig, run_real_backtest
 
 
 def _panel(days: int = 6, names: int = 3) -> tuple[pd.DataFrame, pd.DataFrame]:

@@ -7,8 +7,8 @@ from src.backtest.engine import (
     run_backtest,
 )
 from src.backtest.ensemble_methods import _smooth_with_history
-from src.backtest.metrics import cumulative_nav, max_drawdown
-from src.backtest.portfolio import PortfolioConfig
+from src.utils.backtest_metrics import cumulative_nav, max_drawdown
+from src.portfolio.weights import PortfolioConfig
 from src.experiment.returns import align_predictions_to_returns
 
 

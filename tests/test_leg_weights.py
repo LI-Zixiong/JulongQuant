@@ -4,7 +4,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from src.backtest.live_account import _combine_leg_score
+from src.portfolio.live_scores import _combine_leg_score
 
 
 def _frame() -> pd.DataFrame:

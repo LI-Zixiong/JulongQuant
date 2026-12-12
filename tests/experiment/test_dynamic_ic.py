@@ -632,7 +632,7 @@ def test_gate09_dataset_builder_does_not_rescale_features():
 
 def test_gate10_all_ones_gate_is_identity_across_four_layers():
     from src.backtest.engine import run_backtest
-    from src.backtest.portfolio import PortfolioConfig
+    from src.portfolio.weights import PortfolioConfig
     from src.models.lightgbm_model import LightGBMConfig, build_lightgbm_model
     from src.utils.seed import set_seed
 

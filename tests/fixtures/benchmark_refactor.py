@@ -16,9 +16,9 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from src.backtest.live_account import load_live_predictions
-from src.backtest.metrics import calculate_ic_series
-from src.backtest.real_backtest import RealBacktestConfig, run_real_backtest
+from src.portfolio.live_scores import load_live_predictions
+from src.utils.backtest_metrics import calculate_ic_series
+from src.account.execution import RealBacktestConfig, run_real_backtest
 from src.pipeline.factor_panel import FactorPanelConfig, winsorize_zscore
 
 SEED = 20261210

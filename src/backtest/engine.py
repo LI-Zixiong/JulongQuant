@@ -119,6 +119,23 @@ def _get_next_return_date(
 
     return pd.Timestamp(return_dates[position])
 
+
+def _locked_weights(
+    previous_weights: pd.Series | None,
+    quotes_on_date: pd.Series,
+) -> pd.Series:
+    """Held weights whose stock has no quote on the signal date.
+
+    Trades fill at the signal-date close, so such holdings cannot be sold and
+    must keep earning the next window's return instead of being reallocated.
+    """
+    if previous_weights is None or previous_weights.empty:
+        return pd.Series(dtype=float)
+    quoted = quotes_on_date.index
+    locked = previous_weights[~previous_weights.index.isin(quoted)].astype(float)
+    return locked
+
+
 def _compute_period_return(
     weights: pd.Series,
     next_returns: pd.Series,
@@ -275,13 +292,30 @@ def run_backtest(
                 "Please check prediction dates."
             )
 
+        next_returns = return_lookup[return_date]
+
         weights = build_portfolio_weights(
             pred_df=daily_pred,
             config=portfolio_config,
             previous_weights=previous_weights,
         )
 
-        next_returns = return_lookup[return_date]
+        # Trades happen at signal-date close: a holding without a quote on the
+        # signal date cannot be sold and must earn the next window's return.
+        signal_quotes = return_lookup.get(signal_date, pd.Series(dtype=float))
+        locked = _locked_weights(previous_weights, signal_quotes)
+        tradable = weights.drop(index=locked.index, errors="ignore").astype(float)
+        free_weight = max(0.0, 1.0 - float(locked.sum()))
+        if tradable.sum() > 0.0 and free_weight > 0.0:
+            tradable = tradable / float(tradable.sum()) * free_weight
+        else:
+            tradable = pd.Series(dtype=float)
+        if len(locked) > 0:
+            print(
+                f"  [warn] suspended holdings on {signal_date.date()}: "
+                f"{len(locked)} stock(s) locked, {locked.sum():.2%} of capital"
+            )
+        weights = pd.concat([tradable, locked]).sort_index()
 
         period_return = _compute_period_return(
             weights=weights,

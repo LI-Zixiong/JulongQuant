@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from src.backtest import real_backtest as RB
+from src.account import execution as RB
 from website.convert_data import _published_nav
 
 

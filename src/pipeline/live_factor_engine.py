@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import gc
+import os
 import time
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
+from multiprocessing import get_context
 from typing import Iterable, Sequence
 
 import numpy as np
@@ -109,6 +112,133 @@ def _assert_band_size(
         )
 
 
+
+_WORKER_ENV = "JULONG_FACTOR_WORKERS"
+_MAX_WORKERS = 4
+_WORKER_STATE: dict[str, object] = {}
+
+
+def _worker_count() -> int:
+    """Band-level parallelism. Capped: each worker holds one history slice."""
+    raw = os.environ.get(_WORKER_ENV, "1").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return 1
+    return max(1, min(value, _MAX_WORKERS))
+
+
+def _init_band_worker(
+    base: pd.DataFrame,
+    financial: pd.DataFrame,
+    dates: pd.DatetimeIndex,
+    config: FactorPanelConfig,
+    keys: list[str],
+    meta_cols: list[str],
+    band_factors: dict[int, list[str]],
+) -> None:
+    """Stage read-only inputs once per process (spawn pickles them once each)."""
+    _WORKER_STATE.update(
+        base=base,
+        financial=financial,
+        dates=dates,
+        config=config,
+        keys=keys,
+        meta_cols=meta_cols,
+        band_factors=band_factors,
+    )
+
+
+def _band_job(band: int) -> pd.DataFrame | None:
+    state = _WORKER_STATE
+    return _compute_band_rows(
+        band=band,
+        band_factors=state["band_factors"][band],  # type: ignore[index]
+        base=state["base"],  # type: ignore[arg-type]
+        financial=state["financial"],  # type: ignore[arg-type]
+        dates=state["dates"],  # type: ignore[arg-type]
+        config=state["config"],  # type: ignore[arg-type]
+        keys=state["keys"],  # type: ignore[arg-type]
+        meta_cols=state["meta_cols"],  # type: ignore[arg-type]
+        shared_cache=None,
+    )
+
+
+def _compute_band_rows(
+    *,
+    band: int,
+    band_factors: Sequence[str],
+    base: pd.DataFrame,
+    financial: pd.DataFrame,
+    dates: pd.DatetimeIndex,
+    config: FactorPanelConfig,
+    keys: list[str],
+    meta_cols: list[str],
+    shared_cache: dict[str, object] | None,
+) -> pd.DataFrame | None:
+    """Compute one history band. Independent across bands; safe to thread."""
+    t0 = time.perf_counter()
+    history_rows = max(
+        LIVE_FACTOR_REGISTRY[f].daily_history for f in band_factors
+    )
+    band_base = _band_tail(
+        base, config.date_col, config.stock_col,
+        history_rows, output_dates=dates,
+    )
+    earliest = pd.Timestamp(sorted(pd.DatetimeIndex(dates).normalize())[0])
+    _assert_band_size(
+        band_base, config.date_col, config.stock_col,
+        history_rows, earliest,
+    )
+    print(
+        f"  [band {band:3d}d] history={history_rows} output_dates="
+        f"{len(pd.Index(dates).unique())} rows={len(band_base):,} "
+        f"stocks={band_base[config.stock_col].nunique()} "
+        f"dates={band_base[config.date_col].min().date()}~"
+        f"{band_base[config.date_col].max().date()}",
+        flush=True,
+    )
+    cache = shared_cache if shared_cache is not None else {}
+    frame: pd.DataFrame | None = None
+    batches = list(iter_factor_batches(band_factors))
+    for spec in batches:
+        factors = tuple(spec.factors)
+        if len(factors) > 10:
+            raise RuntimeError(f"Live factor batch exceeds memory cap: {spec.name}")
+        print(
+            f"  live {band:3d}d/{spec.name}: {len(factors)} factors, "
+            f"{band_base[config.date_col].nunique()} dates",
+            flush=True,
+        )
+        part = compute_factor_columns(
+            base_panel=band_base,
+            financial_quarterly=financial,
+            config=config,
+            factor_names=factors,
+            shared_cache=cache,
+            target_dates=dates,
+        )
+        part = part[part[config.date_col].isin(dates)]
+        factor_cols = [factor for factor in factors if factor in part.columns]
+        if frame is None:
+            keep_meta = [col for col in meta_cols if col in part.columns]
+            frame = part[keys + keep_meta + factor_cols].copy()
+        else:
+            frame = frame.merge(
+                part[keys + factor_cols],
+                on=keys, how="inner", validate="one_to_one",
+            )
+        del part
+        gc.collect()
+    del band_base
+    print(
+        f"  [band {band:3d}d] {len(band_factors)} factors in {len(batches)} "
+        f"batches, {time.perf_counter() - t0:.1f}s",
+        flush=True,
+    )
+    return frame
+
+
 def compute_live_factor_rows(
     base_tail: pd.DataFrame,
     financial_quarterly: pd.DataFrame,
@@ -157,74 +287,72 @@ def compute_live_factor_rows(
         "mktcap_float", "mktcap_total", "volume", "amount", "trade_status",
         "limit_status", "turnover_rate", "pb", "pe_ttm",
     ]
-    result: pd.DataFrame | None = None
+    bands = [band for band in _HISTORY_BANDS if by_band[band]]
+    workers = _worker_count()
     shared_cache: dict[str, object] = {}
-    total_factors_done = 0
 
-    for band in _HISTORY_BANDS:
-        band_factors = by_band[band]
-        if not band_factors:
-            continue
-        t0 = time.perf_counter()
-        history_rows = max(
-            LIVE_FACTOR_REGISTRY[f].daily_history for f in band_factors
-        )
-        band_base = _band_tail(
-            base, config.date_col, config.stock_col,
-            history_rows, output_dates=dates,
-        )
-        earliest = pd.Timestamp(
-            sorted(pd.DatetimeIndex(dates).normalize())[0]
-        )
-        _assert_band_size(
-            band_base, config.date_col, config.stock_col,
-            history_rows, earliest,
-        )
-        print(
-            f"  [band {band:3d}d] history={history_rows} output_dates="
-            f"{len(pd.Index(dates).unique())} rows={len(band_base):,} "
-            f"stocks={band_base[config.stock_col].nunique()} "
-            f"dates={band_base[config.date_col].min().date()}~"
-            f"{band_base[config.date_col].max().date()}",
-            flush=True,
-        )
-        batches = list(iter_factor_batches(band_factors))
-        total_factors_done += len(band_factors)
-        for spec in batches:
-            factors = tuple(spec.factors)
-            if len(factors) > 10:
-                raise RuntimeError(f"Live factor batch exceeds memory cap: {spec.name}")
-            print(
-                f"  live {band:3d}d/{spec.name}: {len(factors)} factors, "
-                f"{band_base[config.date_col].nunique()} dates",
-                flush=True,
-            )
-            part = compute_factor_columns(
-                base_panel=band_base,
-                financial_quarterly=financial,
-                config=config,
-                factor_names=factors,
-                shared_cache=shared_cache,
-                target_dates=dates,
-            )
-            part = part[part[config.date_col].isin(dates)]
-            factor_cols = [factor for factor in factors if factor in part.columns]
-            if result is None:
-                keep_meta = [col for col in meta_cols if col in part.columns]
-                result = part[keys + keep_meta + factor_cols].copy()
-            else:
-                result = result.merge(
-                    part[keys + factor_cols],
-                    on=keys, how="inner", validate="one_to_one",
+    if workers > 1 and len(bands) > 1:
+        try:
+            with ProcessPoolExecutor(
+                max_workers=min(workers, len(bands)),
+                mp_context=get_context("spawn"),
+                initializer=_init_band_worker,
+                initargs=(
+                    base, financial, dates, config, keys, meta_cols,
+                    {band: list(by_band[band]) for band in bands},
+                ),
+            ) as pool:
+                band_frames = dict(zip(
+                    bands, pool.map(_band_job, bands, chunksize=1)))
+        except Exception as exc:  # noqa: BLE001 - never block the daily update
+            print(f"  [warn] parallel factor bands failed ({exc}); "
+                  f"falling back to serial", flush=True)
+            band_frames = {
+                band: _compute_band_rows(
+                    band=band,
+                    band_factors=by_band[band],
+                    base=base,
+                    financial=financial,
+                    dates=dates,
+                    config=config,
+                    keys=keys,
+                    meta_cols=meta_cols,
+                    shared_cache=shared_cache,
                 )
-            del part
-            gc.collect()
-        elapsed = time.perf_counter() - t0
-        print(
-            f"  [band {band:3d}d] {len(band_factors)} factors in {len(batches)} "
-            f"batches, {elapsed:.1f}s ({total_factors_done}/100 factors done)",
-            flush=True,
-        )
+                for band in bands
+            }
+    else:
+        band_frames = {
+            band: _compute_band_rows(
+                band=band,
+                band_factors=by_band[band],
+                base=base,
+                financial=financial,
+                dates=dates,
+                config=config,
+                keys=keys,
+                meta_cols=meta_cols,
+                shared_cache=shared_cache,
+            )
+            for band in bands
+        }
+
+    result: pd.DataFrame | None = None
+    for band in bands:
+        frame = band_frames[band]
+        if frame is None:
+            continue
+        if result is None:
+            result = frame
+        else:
+            factor_cols = [
+                col for col in frame.columns
+                if col not in keys and col not in meta_cols
+            ]
+            result = result.merge(
+                frame[keys + factor_cols],
+                on=keys, how="inner", validate="one_to_one",
+            )
 
     if result is None:
         return pd.DataFrame()

@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.backtest.portfolio import PortfolioConfig, build_portfolio_weights
+from src.portfolio.weights import PortfolioConfig, build_portfolio_weights
 
 
 def _make_prediction_df() -> pd.DataFrame:

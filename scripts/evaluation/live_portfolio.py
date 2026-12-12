@@ -1,4 +1,4 @@
-"""Thin CLI wrapper — see :func:`src.backtest.live_account.build_ledger`.
+"""Thin CLI wrapper — see :func:`src.reporting.live_ledger.build_ledger`.
 
 Usage: python -m scripts.evaluation.live_portfolio
 """

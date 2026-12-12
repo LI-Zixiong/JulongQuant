@@ -1,7 +1,7 @@
 """Dividend cash flow: accrual at ex-date, receivable in NAV, cash on pay-date."""
 import pandas as pd
 
-from src.backtest.real_backtest import RealBacktestConfig, run_real_backtest
+from src.account.execution import RealBacktestConfig, run_real_backtest
 
 DAYS = pd.to_datetime(["2026-07-01", "2026-07-02", "2026-07-03", "2026-07-06"])
 

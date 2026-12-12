@@ -8,7 +8,7 @@ the daily chain and the rebuild scripts legitimately overwrite their own
 outputs there.
 
 The daily chain (``scripts/dataset/daily_update.py``, the ledger writer in
-``src/backtest/live_account.py``) passes ``allow=True``: it *is* the authorized
+``src/reporting/live_ledger.py``) passes ``allow=True``: it *is* the authorized
 production writer.  Manual rebuild entrypoints keep the guard so a forgotten
 output path cannot land on the frozen production state.
 

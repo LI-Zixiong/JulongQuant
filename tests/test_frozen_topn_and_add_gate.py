@@ -10,8 +10,8 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from src.backtest.portfolio import PortfolioConfig, build_portfolio_weights
-from src.backtest.real_backtest import (
+from src.portfolio.weights import PortfolioConfig, build_portfolio_weights
+from src.account.execution import (
     RealBacktestConfig,
     _add_blocked_by_price,
     _build_buy_targets,

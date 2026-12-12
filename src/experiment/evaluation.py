@@ -2,7 +2,7 @@
 Experiment evaluation utilities.
 
 This module does not implement new metrics.
-It adapts existing metrics from src.backtest.metrics and run_backtest into
+It adapts existing metrics from src.utils.backtest_metrics and run_backtest into
 experiment-level valid/test outputs.
 """
 
